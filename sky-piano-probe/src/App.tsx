@@ -70,6 +70,9 @@ export default function App() {
     probe
       .defaults()
       .then((fallback) => {
+        if (!fallback) {
+          return;
+        }
         setFields((old) =>
           Object.values(old).some((value) => value !== "") ? old : toFields(fallback),
         );
@@ -78,6 +81,9 @@ export default function App() {
     probe
       .info()
       .then((info) => {
+        if (!info) {
+          return;
+        }
         setScreen(`${info.width} × ${info.height}`);
         if (info.saved) {
           setFields(toFields(info.saved));
