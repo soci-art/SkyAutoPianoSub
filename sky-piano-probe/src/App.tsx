@@ -26,10 +26,11 @@ const strings: typeof locales.en = Object.assign(
 
 const probe = actions<typeof extension>();
 
-const VERSION = "0.3.6";
+const VERSION = "0.3.7";
 /** Her phone's logical size, read successfully by 0.2.1. */
 const FALLBACK_SCREEN = { width: 932, height: 430 };
-/** Fixed calibration for this diagnostic build (no text fields). */
+// Fallback calibration, used until the page learns the saved one (a
+// successful auto-recognition stores it on device).
 const CAL: Calibration = defaultCalibration(
   FALLBACK_SCREEN.width,
   FALLBACK_SCREEN.height,
@@ -46,6 +47,7 @@ export default function App() {
   // the calibration is the fixed fallback, and opening the page still
   // makes no call. If this page survives, components come back one
   // at a time.
+  const [cal, setCal] = useState<Calibration>(CAL);
   const [lines, setLines] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
 
@@ -90,9 +92,13 @@ export default function App() {
               onPress={() =>
                 step("测二", async () => {
                   const info = await probe.info();
-                  return info
-                    ? `2 设备信息：通（${info.width} × ${info.height}）`
-                    : "2 设备信息：空结果";
+                  if (!info) {
+                    return "2 设备信息：空结果";
+                  }
+                  if (info.saved) {
+                    setCal(info.saved);
+                  }
+                  return `2 设备信息：通（${info.width} × ${info.height}）${info.saved ? "，已载入识别校准" : ""}`;
                 })
               }
             />
@@ -110,20 +116,20 @@ export default function App() {
           </Section>
           <Section title={strings.probes}>
             <Button
+              label={strings.recognize}
+              onPress={() => step("自动识别", () => probe.recognize())}
+            />
+            <Button
               label={strings.chord}
-              onPress={() => step("探针一", () => probe.chord(CAL))}
+              onPress={() => step("探针一", () => probe.chord(cal))}
             />
             <Button
               label={strings.tempo}
-              onPress={() => step("探针二", () => probe.tempo(CAL))}
+              onPress={() => step("探针二", () => probe.tempo(cal))}
             />
             <Button
               label={strings.sustain}
-              onPress={() => step("探针三", () => probe.sustain(CAL))}
-            />
-            <Button
-              label={strings.detect}
-              onPress={() => step("探针四", () => probe.detect(CAL))}
+              onPress={() => step("探针三", () => probe.sustain(cal))}
             />
           </Section>
           <Section title={strings.hint}>

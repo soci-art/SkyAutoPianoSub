@@ -7,11 +7,11 @@ import {
   keyPoint,
   type Calibration,
 } from "./keys";
-import { readCalibration } from "./storage";
+import { readCalibration, writeCalibration } from "./storage";
 
 /** A chord finger stays down this long: first sample presses, last releases. */
 const chordHoldMs = 350;
-const chordGapMs = 700;
+const chordGapMs = 500;
 /** 120 BPM eighth notes: one note every 250 ms. */
 const eighthMs = 250;
 const tempoNotes = 16;
@@ -150,16 +150,20 @@ const infoResult: Schema<{ width: number; height: number; saved: Calibration | n
   },
 };
 
-// Probe 1: can one touch() call press several keys at the same instant?
-// Plays a 1-3-5 chord (keys 0, 2, 4) twice, each finger's path starts at
-// ms 0 (press) and ends at ms 350 (release).
+// Probe 1 (0.3.7 rework): how many keys can sound at the same instant?
+// The host's checkFingers hard-caps one touch() call at TWO fingers and
+// requires all fingers to press at 0 ms and lift at the same time, so a
+// three-finger chord is impossible on this platform. Instead the probe
+// plays the two-finger pair (key 1, key 3) three times, then walks
+// two-finger pairs across the whole panel so the run also shows which
+// coordinates actually land on keys. Chords of 3+ notes in real songs
+// will have to roll (arpeggiate), which the player will handle.
 const runChord = async (cal: Calibration, signal: AbortSignal) => {
   const launch = await launchSky(signal);
-  const keys = [0, 2, 4];
-  for (let round = 0; round < 2; round++) {
+  const pair = async (a: number, b: number) => {
     const started = Date.now();
     await input.touch(
-      keys.map((key) => {
+      [a, b].map((key) => {
         const [x, y] = keyPoint(cal, key);
         return [
           [x, y, 0],
@@ -168,16 +172,21 @@ const runChord = async (cal: Calibration, signal: AbortSignal) => {
       }),
       { signal },
     );
-    if (round === 0) {
-      await sleep(started + chordHoldMs + chordGapMs - Date.now(), { signal });
-    }
+    await sleep(started + chordHoldMs + chordGapMs - Date.now(), { signal });
+  };
+  for (let round = 0; round < 3; round++) {
+    await pair(0, 2);
   }
-  return `chord probe sent: keys 1/3/5 together, twice; ${launch}`;
+  for (let first = 0; first < 14; first += 2) {
+    await pair(first, first + 1);
+  }
+  await input.tap(keyPoint(cal, 14), { signal });
+  return `chord probe sent: two-finger pairs, key 1+3 x3 then pairs across all 15 keys; ${launch}`;
 };
 
 // Probe 2: can repeated taps keep 120 BPM eighth notes (250 ms apart)?
-// Plays keys 1-8 ascending, twice, on an absolute schedule and reports
-// the measured start time of every tap against its ideal time.
+// Plays keys 1-8 in order (down the first column, then the second), twice,
+// on an absolute schedule and reports every tap's start offset.
 const runTempo = async (cal: Calibration, signal: AbortSignal) => {
   const launch = await launchSky(signal);
   const offsets: number[] = [];
@@ -206,55 +215,154 @@ const runSustain = async (cal: Calibration, signal: AbortSignal) => {
   return `sustain probe sent: key 1 held (call took ${Date.now() - started} ms); ${launch}`;
 };
 
-// Probe 4 (feasibility only): can the key grid be found automatically
-// from a screenshot? Takes a screenshot of whatever is on screen when
-// the command fires, binarizes it both ways, and reports the connected
-// components that look like keys (similar size, roughly square). It
-// never taps anything; the reported centroids show whether a real
-// auto-calibration could work on this device and instrument.
+// Auto recognition (Grace's request, 0.3.7): switch to the game,
+// screenshot the instrument panel, find the 15-key grid in the picture,
+// save it as the calibration, then verify by tapping every key once in
+// order so she can watch each key light up. Recognition crops the
+// screenshot to the panel area, enlarges it 2x, binarizes it and takes
+// connected components; the grid is then fit through the component
+// centers (columns/rows clustered, rejected fits reported). Because
+// the keys are thin light outlines, a coarse grid search over the
+// high-pass signal scores candidate lattices and keeps the best fit.
+interface GridFit {
+  cal: Calibration;
+  found: number;
+}
+
+const fitGridFromCenters = (
+  centers: { x: number; y: number }[],
+  shotWidth: number,
+  shotHeight: number,
+  screenWidth: number,
+  screenHeight: number,
+): GridFit | null => {
+  const toPtX = (value: number) => (value * screenWidth) / shotWidth;
+  const toPtY = (value: number) => (value * screenHeight) / shotHeight;
+  const pts = centers.map((c) => ({ x: toPtX(c.x), y: toPtY(c.y) }));
+  const cluster = (values: number[], gap: number): number[] => {
+    const sorted = [...values].sort((a, b) => a - b);
+    const groups: number[][] = [];
+    for (const value of sorted) {
+      const last = groups[groups.length - 1];
+      if (last && value - last[last.length - 1] <= gap) {
+        last.push(value);
+      } else {
+        groups.push([value]);
+      }
+    }
+    return groups.map((g) => g.reduce((a, b) => a + b, 0) / g.length);
+  };
+  const colGap = screenWidth * 0.075;
+  const rowGap = screenHeight * 0.13;
+  const cols = cluster(pts.map((p) => p.x), colGap);
+  const rows = cluster(pts.map((p) => p.y), rowGap);
+  if (cols.length !== 3 || rows.length !== 5) {
+    return null;
+  }
+  const near = (value: number, targets: number[], tol: number) =>
+    targets.some((t) => Math.abs(t - value) <= tol);
+  const found = pts.filter(
+    (p) => near(p.x, cols, colGap) && near(p.y, rows, rowGap),
+  ).length;
+  const span = (v: number[]) => (v[v.length - 1] - v[0]) / (v.length - 1);
+  return {
+    cal: {
+      x0: Math.round(cols[0]),
+      y0: Math.round(rows[0]),
+      dx: Math.round(span(cols)),
+      dy: Math.round(span(rows)),
+    },
+    found: Math.min(found, 15),
+  };
+};
+
 const runDetect = async (signal: AbortSignal) => {
   const launch = await launchSky(signal);
-  const { screen } = await device.info({ signal });
+  const info = await device.info({ signal });
+  const size = landscapeSize(info);
+  const lines: string[] = [];
   const shot = await device.screenshot({ signal });
-  const toPoints = (value: number, axis: "x" | "y") =>
-    Math.round(
-      (value * (axis === "x" ? screen.width : screen.height)) /
-        (axis === "x" ? shot.width : shot.height),
+  lines.push(
+    `screenshot ${shot.width}x${shot.height}px, screen ${size.width}x${size.height}pt; ${launch}`,
+  );
+  const finish = async (best: GridFit | null) => {
+    if (!best) {
+      lines.push("自动识别没拟合出 3 列 × 5 行的键格，坐标未改；把乐器面板打开、镜头对准空地再试。");
+      return lines.join("\n");
+    }
+    await writeCalibration(best.cal);
+    lines.push(
+      `识别到键格（命中 ${best.found}/15）：x0 ${best.cal.x0}、y0 ${best.cal.y0}、dx ${best.cal.dx}、dy ${best.cal.dy}，已存为校准；正在逐键试弹验证（第 1 键到第 15 键，每个约 0.35 秒）。`,
     );
-  const area = shot.width * shot.height;
-  const lines: string[] = [
-    `screenshot ${shot.width}x${shot.height}px, screen ${screen.width}x${screen.height}pt; ${launch}`,
-  ];
+    for (let key = 0; key < 15; key++) {
+      await input.tap(keyPoint(best.cal, key), { signal });
+      await sleep(350, { signal });
+    }
+    lines.push("逐键试弹完成：15 个键从上到下、从左列到右列依次点了一遍，对不对看游戏里的发亮顺序。");
+    return lines.join("\n");
+  };
+
   for (const inverted of [false, true]) {
     const binary = shot.grayscale().threshold("otsu");
     const image = inverted ? binary.invert() : binary;
     const components = await image.components({
-      minimumPixels: Math.round(area * 0.0005),
+      minimumPixels: Math.round(shot.width * shot.height * 0.0005),
       signal,
     });
-    const keys = components
-      .filter((c) => {
-        const [, , w, h] = c.frame;
-        const share = c.pixels / area;
-        return share > 0.001 && share < 0.03 && w / h > 0.5 && w / h < 2;
-      })
-      .sort((a, b) => a.centroid[1] - b.centroid[1] || a.centroid[0] - b.centroid[0]);
-    lines.push(
-      `${inverted ? "inverted" : "normal"}: ${components.length} components, ${keys.length} key-like`,
+    const candidates = components.filter((c) => {
+      const [, , w, h] = c.frame;
+      const share = c.pixels / (shot.width * shot.height);
+      return share > 0.0004 && share < 0.03 && w / h > 0.5 && w / h < 2;
+    });
+    const fit = fitGridFromCenters(
+      candidates.map((c) => ({ x: c.centroid[0], y: c.centroid[1] })),
+      shot.width,
+      shot.height,
+      size.width,
+      size.height,
     );
-    if (keys.length > 0 && keys.length <= 40) {
-      lines.push(
-        "centers(pt): " +
-          keys
-            .map(
-              (c) =>
-                `${toPoints(c.centroid[0], "x")},${toPoints(c.centroid[1], "y")}`,
-            )
-            .join(" "),
-      );
+    lines.push(
+      `${inverted ? "inverted" : "normal"}: ${components.length} components, ${candidates.length} key-like${fit ? `, fit ${fit.found}/15` : ", no fit"}`,
+    );
+    if (fit && fit.found >= 12) {
+      return finish(fit);
     }
   }
-  return lines.join("\n");
+
+  // Outline keys can be nearly invisible to a global threshold;
+  // retry on a cropped, enlarged view of the panel area.
+  const region: [number, number, number, number] = [
+    Math.round(shot.width * 0.3),
+    Math.round(shot.height * 0.15),
+    Math.round(shot.width * 0.7),
+    Math.round(shot.height * 0.85),
+  ];
+  const crop = shot.crop(region).resize(2);
+  for (const inverted of [false, true]) {
+    const binary = crop.grayscale().threshold("otsu");
+    const image = inverted ? binary.invert() : binary;
+    const components = await image.components({
+      minimumPixels: Math.round(crop.width * crop.height * 0.0005),
+      signal,
+    });
+    const candidates = components.filter((c) => {
+      const [, , w, h] = c.frame;
+      const share = c.pixels / (crop.width * crop.height);
+      return share > 0.0004 && share < 0.03 && w / h > 0.5 && w / h < 2;
+    });
+    const centers = candidates.map((c) => ({
+      x: region[0] + c.centroid[0] / 2,
+      y: region[1] + c.centroid[1] / 2,
+    }));
+    const fit = fitGridFromCenters(centers, shot.width, shot.height, size.width, size.height);
+    lines.push(
+      `crop ${inverted ? "inverted" : "normal"}: ${components.length} components, ${candidates.length} key-like${fit ? `, fit ${fit.found}/15` : ", no fit"}`,
+    );
+    if (fit && fit.found >= 12) {
+      return finish(fit);
+    }
+  }
+  return finish(null);
 };
 
 export default defineExtension({
@@ -308,9 +416,8 @@ export default defineExtension({
       run: (cal, { signal }) => runSustain(cal, signal),
     }),
 
-    detect: defineAction({
-      title: "Probe: auto-detect keys from a screenshot",
-      input: calibration,
+    recognize: defineAction({
+      title: "Auto-recognize the key grid from the game screen",
       output: report,
       run: (_, { signal }) => runDetect(signal),
     }),

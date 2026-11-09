@@ -2,13 +2,13 @@
   "en": {
     "back": "Back",
     "calibration": "Key grid calibration (points)",
-    "chord": "Probe 1: three-finger chord (keys 1·3·5, twice)",
+    "chord": "Probe 1: two-finger chords (1+3, then all keys)",
     "defaults": "Reset to defaults",
-    "detect": "Probe 4: auto-detect keys from a screenshot (no tapping)",
+    "detect": "Auto-recognize key positions",
     "dx": "Horizontal spacing",
     "dy": "Vertical spacing",
     "hint": "How to test",
-    "hintBody": "Diagnostic build 0.3.5 (minimal page): the crash report showed the host dying while creating this page's native views, so this page uses only the view types the official swiplets use. First just open it and wait 10 seconds. Then press Test 1, Test 2, Test 3 in order. Piano probes use the fixed calibration 261/129/102/69 and fire 1 second after the tap; stay on this page.",
+    "hintBody": "0.3.7: open the instrument panel in Sky first, then tap Auto-recognize: it switches to the game, screenshots, finds the key grid, saves it, and taps all 15 keys in order so you can watch them light up. The panel is 3 columns x 5 rows, keys numbered down the columns. Probe 1 is two-finger chords (the platform caps one touch at two fingers; 3+ note chords will roll in the player).",
     "probes": "Probes",
     "result": "Result",
     "running": "Running… stay on this page, it fires in 1 second",
@@ -27,18 +27,19 @@
     "y0": "Key 1 center Y",
     "stepPing": "Test 1: plain call",
     "stepInfo": "Test 2: device info",
-    "stepDefaults": "Test 3: default calibration"
+    "stepDefaults": "Test 3: default calibration",
+    "recognize": "Auto-recognize key positions"
   },
   "zh-Hans": {
     "back": "返回",
     "calibration": "琴键网格校准（单位：点）",
-    "chord": "探针一：三指和弦（1·3·5 键，连弹两次）",
+    "chord": "探针一：两指和弦（1·3 对指＋全键轮换）",
     "defaults": "恢复默认值",
-    "detect": "探针四：截图自动找键（不点屏幕）",
+    "detect": "自动识别按键位置",
     "dx": "横向键距",
     "dy": "纵向键距",
     "hint": "测试方法",
-    "hintBody": "0.3.6：点下探针会自动切到光遇、稍等一下再按下琴键，你不用手动切 App。先在光遇里把乐器打开摆好，再回来点探针，盯着游戏看键有没有被按下去；结果切回来后会写在本页。探针用固定校准 261/129/102/69。",
+    "hintBody": "0.3.7：先在光遇里把乐器面板打开，再点「自动识别按键位置」——会自动切到光遇、截屏找键、存下坐标，再逐个键试弹一遍（第 1 键到第 15 键），你盯着游戏看每个键是否按顺序发亮。键的排布是竖排 3 列 × 5 行，顺序从左列最上面往下数。探针一是两指和弦（平台一次最多两根手指，三指和弦做不到，正式版里 3 个音以上的和弦会快速滚动弹）。",
     "probes": "探针",
     "result": "结果",
     "running": "已开始…停在本页别动，1 秒后触发",
@@ -57,6 +58,7 @@
     "y0": "第 1 键中心 Y",
     "stepPing": "测一：普通调用",
     "stepInfo": "测二：设备信息",
-    "stepDefaults": "测三：默认校准"
+    "stepDefaults": "测三：默认校准",
+    "recognize": "自动识别按键位置"
   }
 }
