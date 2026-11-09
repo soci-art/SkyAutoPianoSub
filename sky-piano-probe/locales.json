@@ -8,7 +8,7 @@
     "dx": "Horizontal spacing",
     "dy": "Vertical spacing",
     "hint": "How to test",
-    "hintBody": "Diagnostic build 0.3.3: the self-check above runs three calls in order. Then tap a probe and STAY on this page: it fires after 1 second and the result shows below.",
+    "hintBody": "Diagnostic build 0.3.4: this page now makes NO call when it opens. In the self-check section above, press the three test buttons one at a time, in order, and note which step makes the app die (or shows a result). Piano probes work right away with the pre-filled calibration.",
     "probes": "Probes",
     "result": "Result",
     "running": "Running… stay on this page, it fires in 1 second",
@@ -24,7 +24,10 @@
     "timeout": "No result after 45 s. Check that the service above is on, then try again.",
     "title": "Sky Piano Probe",
     "x0": "Key 1 center X",
-    "y0": "Key 1 center Y"
+    "y0": "Key 1 center Y",
+    "stepPing": "Test 1: plain call",
+    "stepInfo": "Test 2: device info",
+    "stepDefaults": "Test 3: default calibration"
   },
   "zh-Hans": {
     "back": "返回",
@@ -35,7 +38,7 @@
     "dx": "横向键距",
     "dy": "纵向键距",
     "hint": "测试方法",
-    "hintBody": "诊断版 0.3.3：上方自检会依次跑三个调用并写明结果。然后点一个探针、停在本页别动：1 秒后触发，结果显示在下方。",
+    "hintBody": "诊断版 0.3.4：本页打开时不做任何调用。请在上方自检区按顺序逐个点三个测试按钮（测一、测二、测三），记下点到哪一步时 App 消失（或显示结果）。弹琴探针用预填的校准值即可直接点。",
     "probes": "探针",
     "result": "结果",
     "running": "已开始…停在本页别动，1 秒后触发",
@@ -51,6 +54,9 @@
     "timeout": "45 秒没等到结果。确认上面的服务开关是开着的，再试一次。",
     "title": "光遇弹琴探针",
     "x0": "第 1 键中心 X",
-    "y0": "第 1 键中心 Y"
+    "y0": "第 1 键中心 Y",
+    "stepPing": "测一：普通调用",
+    "stepInfo": "测二：设备信息",
+    "stepDefaults": "测三：默认校准"
   }
 }

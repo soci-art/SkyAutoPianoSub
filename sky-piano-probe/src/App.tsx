@@ -17,7 +17,7 @@ import {
   keyboardType,
   navigationTitle,
 } from "@expo/ui/swift-ui/modifiers";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { preferredLocalizations } from "@swipt/api/localization";
 import { actions, exit } from "@swipt/api/swiplet";
 
@@ -37,9 +37,8 @@ const strings: typeof locales.en = Object.assign(
 
 const probe = actions<typeof extension>();
 
-const VERSION = "0.3.3";
-/** Her phone's logical size, read successfully by 0.2.1: fallback when the
- *  device-info call fails, so the probes stay usable. */
+const VERSION = "0.3.4";
+/** Her phone's logical size, read successfully by 0.2.1. */
 const FALLBACK_SCREEN = { width: 932, height: 430 };
 
 const logError = (error: Error) => console.error(error);
@@ -66,69 +65,82 @@ const parse = (fields: Fields): Calibration | null => {
 };
 
 export default function App() {
-  const [fields, setFields] = useState<Fields>({ x0: "", y0: "", dx: "", dy: "" });
-  const [screen, setScreen] = useState("");
+  // 0.3.4 zero-call build: opening the page makes NO extension call at
+  // all, and the fields start pre-filled with the known-good fallback
+  // calibration so the probes are usable immediately. The three calls
+  // that used to run automatically are now three separate buttons under
+  // the self-check section: press them one at a time, note each result.
+  const [fields, setFields] = useState<Fields>(() =>
+    toFields(defaultCalibration(FALLBACK_SCREEN.width, FALLBACK_SCREEN.height)),
+  );
+  const [screen, setScreen] = useState(
+    `${FALLBACK_SCREEN.width} × ${FALLBACK_SCREEN.height}（兜底）`,
+  );
   const [checks, setChecks] = useState<string[]>([]);
   const [running, setRunning] = useState<string | null>(null);
   const [result, setResult] = useState("");
 
-  // 0.3.3 self-check: three steps, in order, each reported at the top of
-  // the page with its raw outcome. Step 1 is a plain call that touches no
-  // device API; steps 2 and 3 both start with device.info on the extension
-  // side. If the device step fails, the fields fall back to this phone's
-  // known size so the piano probes (which never call device.info) can run.
-  useEffect(() => {
-    let alive = true;
-    const note = (line: string) => {
-      if (alive) {
-        setChecks((old) => [...old, line]);
-      }
-    };
-    const fillIfEmpty = (cal: Calibration) =>
-      setFields((old) =>
-        Object.values(old).some((value) => value !== "") ? old : toFields(cal),
-      );
-    (async () => {
-      try {
-        const pong = await probe.ping();
-        note(pong ? "1 普通调用：通" : "1 普通调用：空结果");
-      } catch (error) {
-        note(`1 普通调用失败：${String(error)}`);
-      }
-      try {
-        const info = await probe.info();
-        if (info) {
-          setScreen(`${info.width} × ${info.height}`);
-          if (info.saved) {
-            setFields(toFields(info.saved));
-          }
-          note("2 设备信息：通");
-        } else {
-          note("2 设备信息：空结果");
+  const note = (line: string) => setChecks((old) => [...old, line]);
+
+  const checkPing = async () => {
+    try {
+      const pong = await probe.ping();
+      note(pong ? "1 普通调用：通" : "1 普通调用：空结果");
+    } catch (error) {
+      note(`1 普通调用失败：${String(error)}`);
+    }
+  };
+
+  const checkInfo = async () => {
+    try {
+      const info = await probe.info();
+      if (info) {
+        setScreen(`${info.width} × ${info.height}`);
+        if (info.saved) {
+          setFields(toFields(info.saved));
         }
-      } catch (error) {
-        note(`2 设备信息失败：${String(error)}`);
+        note("2 设备信息：通");
+      } else {
+        note("2 设备信息：空结果");
       }
-      try {
-        const fallback = await probe.defaults();
-        if (fallback) {
-          fillIfEmpty(fallback);
-          note("3 默认校准：通");
-        } else {
-          note("3 默认校准：空结果");
-        }
-      } catch (error) {
-        note(`3 默认校准失败：${String(error)}`);
+    } catch (error) {
+      note(`2 设备信息失败：${String(error)}`);
+    }
+  };
+
+  const checkDefaults = async () => {
+    try {
+      const next = await probe.defaults();
+      if (next) {
+        setFields(toFields(next));
+        note("3 默认校准：通");
+      } else {
+        note("3 默认校准：空结果");
       }
-      fillIfEmpty(defaultCalibration(FALLBACK_SCREEN.width, FALLBACK_SCREEN.height));
-      setScreen(
-        (old) => old || `${FALLBACK_SCREEN.width} × ${FALLBACK_SCREEN.height}（兜底）`,
-      );
-    })().catch((error) => note(`自检异常：${String(error)}`));
-    return () => {
-      alive = false;
-    };
-  }, []);
+    } catch (error) {
+      note(`3 默认校准失败：${String(error)}`);
+    }
+  };
+
+  const stepRow = (
+    name: string,
+    label: string,
+    task: () => Promise<void>,
+  ) => (
+    <Button
+      onPress={() => {
+        setRunning(name);
+        task().finally(() => setRunning(null));
+      }}
+      modifiers={[disabled(running !== null)]}
+    >
+      <HStack>
+        <Text>{label}</Text>
+        <Spacer />
+        {running === name ? <ProgressView /> : null}
+      </HStack>
+    </Button>
+  );
 
   const cal = parse(fields);
   const set = (key: keyof Fields) => (value: string) =>
@@ -146,10 +158,6 @@ export default function App() {
     probe.defaults().then((next) => setFields(toFields(next))).catch(logError);
   };
 
-  // 0.3.1 diagnostic build: the probes call the extension actions
-  // directly again (the 0.2.1 way, which opened and ran), but the
-  // countdown is only 1 second and every step is mirrored into the
-  // result area. The service run loop from 0.3.0 is removed.
   const run = (name: string, task: (cal: Calibration) => Promise<string>) => {
     if (!cal) {
       return;
@@ -204,6 +212,9 @@ export default function App() {
               <Text>
                 {strings.screen}: {screen}
               </Text>
+              {stepRow("ping", strings.stepPing, checkPing)}
+              {stepRow("info", strings.stepInfo, checkInfo)}
+              {stepRow("defaults", strings.stepDefaults, checkDefaults)}
             </Section>
             <Section header={<Text>{strings.hint}</Text>}>
               <Text>{strings.hintBody}</Text>
