@@ -1,0 +1,25 @@
+{
+  "name": "sky-piano-swiplets",
+  "private": true,
+  "source": {
+    "name": "Sky Piano",
+    "localizedNames": {
+      "zh-Hans": "光遇弹琴",
+      "zh-Hant": "光遇彈琴"
+    },
+    "icon": {
+      "color": "purple",
+      "symbol": "pianokeys"
+    }
+  },
+  "workspaces": [
+    "sky-piano-probe"
+  ],
+  "scripts": {
+    "build": "bun run --filter '*' build",
+    "check": "bun run --filter '*' check"
+  },
+  "devDependencies": {
+    "@swipt/cli": "0.1.0-nightly.74"
+  }
+}

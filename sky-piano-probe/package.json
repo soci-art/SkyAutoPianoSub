@@ -1,0 +1,31 @@
+{
+  "devDependencies": {
+    "@expo/ui": "~58.0.26",
+    "@swipt/api": "0.1.0-nightly.74",
+    "@swipt/cli": "0.1.0-nightly.74",
+    "@types/react": "~19.3.0",
+    "react": "19.3.0",
+    "typescript": "^7.0.2"
+  },
+  "name": "sky-piano-probe",
+  "private": true,
+  "scripts": {
+    "build": "swipt project build",
+    "check": "tsc"
+  },
+  "swiplet": {
+    "app": "./src/App.tsx",
+    "extension": "./src/extension.ts",
+    "icon": {
+      "color": "purple",
+      "symbol": "pianokeys"
+    },
+    "id": "sky-piano-probe",
+    "localizedNames": {
+      "zh-Hans": "光遇弹琴探针",
+      "zh-Hant": "光遇彈琴探針"
+    },
+    "name": "Sky Piano Probe"
+  },
+  "version": "0.2.1"
+}
