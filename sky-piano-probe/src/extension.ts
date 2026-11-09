@@ -1,5 +1,7 @@
 import * as device from "@swipt/api/device";
 import * as input from "@swipt/api/input";
+import type { Rect } from "@swipt/api";
+import type { RasterImage } from "@swipt/api/image";
 import { defineAction, defineExtension, type Schema } from "@swipt/api/swiplet";
 
 import {
@@ -8,7 +10,12 @@ import {
   keyPoint,
   type Calibration,
 } from "./keys";
-import { readCalibration, writeCalibration } from "./storage";
+import {
+  readCalibration,
+  readNotifyUrl,
+  writeCalibration,
+  writeNotifyUrl,
+} from "./storage";
 
 /** A chord finger stays down this long: first sample presses, last releases. */
 const chordHoldMs = 350;
@@ -216,35 +223,43 @@ const runSustain = async (cal: Calibration, signal: AbortSignal) => {
   return `sustain probe sent: key 1 held (call took ${Date.now() - started} ms); ${launch}`;
 };
 
-// Auto recognition (Grace's request), third algorithm (0.3.9,
-// plan A+B approved by Grace). 0.3.7's clustering fit failed on
-// noise; 0.3.8's lattice search was worse: it reported a false
-// 15/15 on a bogus grid (x0 86, y0 80, dx 93, dy 44) and SAVED it.
-// Post-mortem, three stacked causes: (1) the "measured" geometry it
-// searched around was itself wrong — the panel is a landscape 5x3
-// grid with ~76 pt pitch (see keys.ts), outside 0.3.8's step ranges,
-// so the true lattice was never in the search space; (2) with
-// hundreds of pooled noise candidates and a loose occupancy test,
-// some lattice always fills all 15 cells; (3) the least-squares
-// refinement had no bounds and dragged dy to 44, and the result was
-// written to storage with no human confirmation.
-// 0.3.9 guards, per the approved plan:
-// - search ranges rebuilt around the true key size;
-// - a candidate center must be seen by at least two different
-//   processing rounds to count (cross-round stability);
-// - occupancy matching is exclusive: one candidate serves one cell;
-// - matched candidates must agree on size (real keys are uniform);
-// - refinement is clamped to the plausible window and near the
-//   coarse fit;
-// - the fit is NEVER saved by the action: it is returned to the page
-//   and only the explicit "save this grid" button writes it, after
-//   Grace has watched the verification taps.
-// A plausible-window check also heals storage: a saved calibration
-// outside the window (like the bogus 86/80/93/44) is replaced by the
-// measured defaults the next time it is read through loadCalibration.
+// Auto recognition (Grace's request), fourth algorithm (0.4.0).
+// 0.3.7's clustering fit failed on noise. 0.3.8's lattice search was
+// worse: it reported a false 15/15 on a bogus grid (x0 86, y0 80,
+// dx 93, dy 44 — dy smaller than one key) and SAVED it. The causes
+// were a loose occupancy test over hundreds of noise candidates, an
+// unbounded least-squares refinement, a wrong "measured" geometry
+// (the panel is a landscape 5x3 grid, ~76 pt pitch — see keys.ts),
+// and no human confirmation. 0.3.9 rebuilt the search on the true
+// geometry and added the guards that still stand: cross-round
+// stability, exclusive matching (one candidate serves one cell),
+// uniform matched sizes, refinement clamped to the plausible
+// window, storage self-heal for implausible saved values, and the
+// fit is NEVER saved by this action — Grace watches the
+// verification taps and confirms with "save this grid". That build
+// scored a genuine 15/15 on her phone (314/89/76/73).
+// 0.4.0 changes, per Grace ("manual calibration is too much
+// trouble, delete it; make recognition work on every device"):
+// - panel first: the translucent panel backdrop is one huge dark
+//   blob; finding it bounds the search region and yields a prior
+//   lattice from the panel's own proportions;
+// - dual feature: a real key is a frame ring with a smaller symbol
+//   (circle/diamond) concentric inside it; candidates with such a
+//   partner win fit ties;
+// - two attempts: attempt 1 stays near the prior; if it does not
+//   reach 13/15, attempt 2 retries with fresh screenshots, wider
+//   windows and extra fixed thresholds (0.35/0.65);
+// - all geometry is fractional (steps, windows, dedupe radius), so
+//   other screen sizes and screenshot scales search identically,
+//   and a portrait screenshot is rotated to landscape first;
+// - on success a push notification goes out (see pushNotify):
+//   Grace is in the game, not on this page, when recognition ends;
+// - the manual calibration section and its tapkey action are gone.
 interface GridFit {
   cal: Calibration;
   found: number;
+  /** How many of the matched candidates carry an inner symbol. */
+  paired: number;
 }
 
 interface PoolEntry {
@@ -255,6 +270,30 @@ interface PoolEntry {
   h: number;
   /** How many distinct processing rounds saw this center. */
   rounds: number;
+  /**
+   * True when another candidate sits concentrically inside this one
+   * at 25-65% of its width — the key's inner symbol (0.4.0).
+   */
+  paired: boolean;
+}
+
+/** A rectangle in screen points, used to bound hypothesis search. */
+interface PtBand {
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+}
+
+/** Per-screenshot geometry for one recognition attempt. */
+interface ShotCtx {
+  toPtX: (value: number) => number;
+  toPtY: (value: number) => number;
+  /** Crop rect (screenshot px) of the panel region or the fallback band. */
+  regionRect: [number, number, number, number];
+  regionLabel: string;
+  band?: PtBand;
+  panelPrior?: Calibration;
 }
 
 interface RecognizeResult {
@@ -278,28 +317,6 @@ const recognizeResultSchema: Schema<RecognizeResult> = {
         required: ["text", "fit"],
         additionalProperties: false,
       }),
-    },
-  },
-};
-
-const tapKeyJsonSchema = {
-  type: "object",
-  properties: {
-    cal: calibrationJsonSchema,
-    key: { type: "number" },
-  },
-  required: ["cal", "key"],
-  additionalProperties: false,
-};
-
-const tapKeyInput: Schema<{ cal: Calibration; key: number }> = {
-  "~standard": {
-    version: 1,
-    vendor: "sky-piano-probe",
-    validate: (value) => ({ value: value as { cal: Calibration; key: number } }),
-    jsonSchema: {
-      input: () => tapKeyJsonSchema,
-      output: () => tapKeyJsonSchema,
     },
   },
 };
@@ -451,6 +468,8 @@ const fitLattice = (
   width: number,
   height: number,
   prior: Calibration,
+  wide: boolean,
+  band?: PtBand,
 ): GridFit | null => {
   if (pool.length < 10) {
     return null;
@@ -460,8 +479,22 @@ const fitLattice = (
   const distToPrior = (cal: Calibration) =>
     Math.abs(cal.x0 - prior.x0) + Math.abs(cal.y0 - prior.y0) +
     Math.abs(cal.dx - prior.dx) * 2 + Math.abs(cal.dy - prior.dy) * 2;
+  const pairedCount = (matched: (PoolEntry | null)[]): number =>
+    matched.reduce((n, entry) => n + (entry && entry.paired ? 1 : 0), 0);
   const state: { best: GridFit | null } = { best: null };
-  const consider = (cal: Calibration) => {
+  const seen = new Set<string>();
+  const consider = (rawCal: Calibration) => {
+    const cal: Calibration = {
+      x0: Math.round(rawCal.x0),
+      y0: Math.round(rawCal.y0),
+      dx: Math.round(rawCal.dx),
+      dy: Math.round(rawCal.dy),
+    };
+    const dedupeKey = `${cal.x0},${cal.y0},${cal.dx},${cal.dy}`;
+    if (seen.has(dedupeKey)) {
+      return;
+    }
+    seen.add(dedupeKey);
     const matched = matchCells(pool, cal, tolX, tolY);
     const found = countMatched(matched);
     if (found < 10) {
@@ -470,20 +503,51 @@ const fitLattice = (
     if (sizeConsistency(matched) < 0.8) {
       return;
     }
+    // Ties break toward fits whose matched candidates carry the
+    // inner-symbol signature, then toward the prior.
+    const paired = pairedCount(matched);
     const current = state.best;
     if (
       !current ||
       found > current.found ||
-      (found === current.found && distToPrior(cal) < distToPrior(current.cal))
+      (found === current.found && paired > current.paired) ||
+      (found === current.found &&
+        paired === current.paired &&
+        distToPrior(cal) < distToPrior(current.cal))
     ) {
-      state.best = { cal, found };
+      state.best = { cal, found, paired };
     }
   };
-  // (a) local search around the prior, steps in the true size range
-  for (let x0 = prior.x0 - 40; x0 <= prior.x0 + 40; x0 += 5) {
-    for (let dx = Math.max(55, prior.dx - 15); dx <= prior.dx + 15; dx += 5) {
-      for (let y0 = prior.y0 - 30; y0 <= prior.y0 + 30; y0 += 5) {
-        for (let dy = Math.max(45, prior.dy - 15); dy <= prior.dy + 15; dy += 5) {
+  // (a) local search around the prior. Steps and windows are screen
+  // fractions, so other sizes and screenshot scales search the same
+  // way; the wide attempt trades step density for reach.
+  const stepMul = wide ? 2 : 1;
+  const xStep = width * 0.0054 * stepMul;
+  const yStep = height * 0.0116 * stepMul;
+  const x0Lo = prior.x0 - (wide ? width * 0.12 : width * 0.043);
+  const x0Hi = prior.x0 + (wide ? width * 0.12 : width * 0.043);
+  const y0Lo = prior.y0 - (wide ? height * 0.1 : height * 0.07);
+  const y0Hi = prior.y0 + (wide ? height * 0.1 : height * 0.07);
+  const dxLo = Math.max(
+    width * 0.055,
+    prior.dx - (wide ? width * 0.027 : width * 0.016),
+  );
+  const dxHi = Math.min(
+    width * 0.115,
+    prior.dx + (wide ? width * 0.027 : width * 0.016),
+  );
+  const dyLo = Math.max(
+    height * 0.11,
+    prior.dy - (wide ? height * 0.058 : height * 0.035),
+  );
+  const dyHi = Math.min(
+    height * 0.24,
+    prior.dy + (wide ? height * 0.058 : height * 0.035),
+  );
+  for (let x0 = x0Lo; x0 <= x0Hi; x0 += xStep) {
+    for (let dx = dxLo; dx <= dxHi; dx += xStep) {
+      for (let y0 = y0Lo; y0 <= y0Hi; y0 += yStep) {
+        for (let dy = dyLo; dy <= dyHi; dy += yStep) {
           consider({ x0, y0, dx, dy });
         }
       }
@@ -498,7 +562,7 @@ const fitLattice = (
     tol: number,
   ): { start: number; step: number; score: number }[] => {
     const out: { start: number; step: number; score: number }[] = [];
-    const seen = new Set<string>();
+    const seenAxis = new Set<string>();
     for (let i = 0; i < values.length; i++) {
       for (let j = 0; j < values.length; j++) {
         if (i === j) {
@@ -511,10 +575,10 @@ const fitLattice = (
           }
           const start = values[i];
           const key = `${Math.round(start)},${Math.round(step)}`;
-          if (seen.has(key)) {
+          if (seenAxis.has(key)) {
             continue;
           }
-          seen.add(key);
+          seenAxis.add(key);
           let score = 0;
           for (const v of values) {
             const idx = Math.round((v - start) / step);
@@ -528,18 +592,32 @@ const fitLattice = (
     }
     return out.sort((a, b) => b.score - a.score).slice(0, 10);
   };
-  const inBand = pool.filter(
-    (c) => c.x > width * 0.12 && c.x < width * 0.9 && c.y > height * 0.02 && c.y < height * 0.8,
+  const inBand = pool.filter((c) =>
+    band
+      ? c.x > band.x0 && c.x < band.x1 && c.y > band.y0 && c.y < band.y1
+      : c.x > width * 0.12 && c.x < width * 0.9 && c.y > height * 0.02 && c.y < height * 0.8,
   );
-  const xs = axisHypotheses(inBand.map((c) => c.x), width * 0.06, width * 0.11, 5, tolX);
-  const ys = axisHypotheses(inBand.map((c) => c.y), height * 0.12, height * 0.23, 3, tolY);
+  const xs = axisHypotheses(
+    inBand.map((c) => c.x),
+    width * (wide ? 0.055 : 0.06),
+    width * 0.115,
+    5,
+    tolX,
+  );
+  const ys = axisHypotheses(
+    inBand.map((c) => c.y),
+    height * (wide ? 0.11 : 0.12),
+    height * 0.24,
+    3,
+    tolY,
+  );
   for (const hx of xs) {
     for (const hy of ys) {
       consider({
-        x0: Math.round(hx.start),
-        y0: Math.round(hy.start),
-        dx: Math.round(hx.step),
-        dy: Math.round(hy.step),
+        x0: hx.start,
+        y0: hy.start,
+        dx: hx.step,
+        dy: hy.step,
       });
     }
   }
@@ -555,9 +633,57 @@ const fitLattice = (
   const refinedMatched = matchCells(pool, refined, tolX, tolY);
   const refinedFound = countMatched(refinedMatched);
   if (refinedFound >= winner.found && sizeConsistency(refinedMatched) >= 0.8) {
-    return { cal: refined, found: refinedFound };
+    return { cal: refined, found: refinedFound, paired: pairedCount(refinedMatched) };
   }
   return winner;
+};
+
+/**
+ * Recognition-success push (0.4.0). The host API has no notification,
+ * vibration or sound call, so the only way to reach Grace while she
+ * is in the game is a push service: the extension sends to her
+ * Bark/ntfy address and the service delivers a real iOS banner.
+ * Never throws; returns a short status string for the result text.
+ */
+const pushNotify = async (title: string, body: string): Promise<string> => {
+  try {
+    const url = (await readNotifyUrl()).trim();
+    if (!url) {
+      return "未设置通知";
+    }
+    let host = "";
+    try {
+      host = new URL(url).hostname;
+    } catch {
+      host = "";
+    }
+    const options: RequestInit = {};
+    if (
+      typeof AbortSignal !== "undefined" &&
+      typeof AbortSignal.timeout === "function"
+    ) {
+      options.signal = AbortSignal.timeout(5000);
+    }
+    let response: Response;
+    if (host.includes("ntfy")) {
+      // ntfy: POST the text to the topic URL. Its Title header only
+      // takes ASCII, so the title rides as the body's first line.
+      response = await fetch(url, {
+        ...options,
+        method: "POST",
+        body: `${title}\n${body}`,
+      });
+    } else {
+      // Bark-style: GET <address>/<title>/<body>.
+      response = await fetch(
+        `${url}/${encodeURIComponent(title)}/${encodeURIComponent(body)}`,
+        options,
+      );
+    }
+    return response.ok ? "通知已发送" : `通知发送失败（HTTP ${response.status}）`;
+  } catch (error) {
+    return `通知发送失败（${String(error)}）`;
+  }
 };
 
 const runDetect = async (signal: AbortSignal): Promise<RecognizeResult> => {
@@ -565,99 +691,316 @@ const runDetect = async (signal: AbortSignal): Promise<RecognizeResult> => {
   await sleep(400, { signal });
   const info = await device.info({ signal });
   const size = landscapeSize(info);
-  const { cal: prior, healed } = await loadCalibration(size.width, size.height);
+  const { cal: loadedPrior, healed } = await loadCalibration(size.width, size.height);
   const lines: string[] = [];
   if (healed) {
     lines.push("注意：之前存下的校准数值不合键尺寸（疑似误识别），已自动恢复为实测默认值。");
   }
-  const shot = await device.screenshot({ signal });
-  lines.push(
-    `screenshot ${shot.width}x${shot.height}px, screen ${size.width}x${size.height}pt; ${launch}`,
-  );
-  const toPt = (value: number, axis: "x" | "y") =>
-    Math.round(
-      (value * (axis === "x" ? size.width : size.height)) /
-        (axis === "x" ? shot.width : shot.height),
+  lines.push(`屏幕 ${size.width}x${size.height}pt；${launch}`);
+
+  const succeed = async (fit: GridFit): Promise<RecognizeResult> => {
+    const note = await pushNotify(
+      "光遇弹琴探针：识别到了",
+      `命中 ${fit.found}/15，正在逐键试弹：x0 ${fit.cal.x0}、y0 ${fit.cal.y0}、dx ${fit.cal.dx}、dy ${fit.cal.dy}`,
     );
-  const pool: PoolEntry[] = [];
-  const addToPool = (entry: PoolEntry) => {
-    const near = pool.find(
-      (o) => Math.abs(o.x - entry.x) < 6 && Math.abs(o.y - entry.y) < 6,
+    lines.push(
+      `识别到键格（命中 ${fit.found}/15）：x0 ${fit.cal.x0}、y0 ${fit.cal.y0}、dx ${fit.cal.dx}、dy ${fit.cal.dy}。正在逐键试弹（第 1 键到第 15 键，逐行从左到右，每个约 0.35 秒）——先看发亮顺序对不对，这组坐标还没保存；试弹对了，回到本页点「保存识别到的坐标」。`,
     );
-    if (near) {
-      near.rounds += 1;
-    } else {
-      pool.push(entry);
+    if (note !== "未设置通知") {
+      lines.push(`（${note}）`);
     }
+    for (let key = 0; key < 15; key++) {
+      await input.tap(keyPoint(fit.cal, key), { signal });
+      await sleep(350, { signal });
+    }
+    lines.push("逐键试弹完成。");
+    return { text: lines.join("\n"), fit: fit.cal };
   };
-  const collect = async (
-    label: string,
-    image: Awaited<ReturnType<typeof device.screenshot>>,
-    offsetX: number,
-    offsetY: number,
-    scaleBack: number,
-  ) => {
-    for (const inverted of [false, true]) {
-      const binary = image.grayscale().threshold("otsu");
-      const variants: [string, typeof binary][] = [
-        ["plain", inverted ? binary.invert() : binary],
-        ["dilated", (inverted ? binary.invert() : binary).dilate(1)],
-      ];
-      for (const [variantName, variant] of variants) {
-        const components = await variant.components({
-          minimumPixels: Math.round(image.width * image.height * 0.0002),
+
+  const runAttempt = async (
+    wide: boolean,
+    tag: string,
+  ): Promise<GridFit | null> => {
+    const pool: PoolEntry[] = [];
+    const raw: PoolEntry[] = [];
+    let prior: Calibration = loadedPrior;
+    let band: PtBand | undefined;
+    let ctxCache: { key: string; ctx: ShotCtx } | null = null;
+
+    const addToPool = (entry: PoolEntry) => {
+      // Dedupe radius is a screen fraction now (about 6 pt on
+      // Grace's phone), so denser screenshots merge the same way.
+      const radius = size.width * 0.0065;
+      const near = pool.find(
+        (o) => Math.abs(o.x - entry.x) < radius && Math.abs(o.y - entry.y) < radius,
+      );
+      if (near) {
+        near.rounds += 1;
+      } else {
+        pool.push(entry);
+      }
+    };
+
+    const buildCtx = async (shot: RasterImage): Promise<ShotCtx> => {
+      const toPtX = (value: number) =>
+        Math.round((value * size.width) / shot.width);
+      const toPtY = (value: number) =>
+        Math.round((value * size.height) / shot.height);
+      // Panel first: the translucent backdrop is a single huge dark
+      // blob, far more stable than any key. Try both otsu polarities
+      // and keep the largest geometrically plausible blob.
+      let bestPanel: { frame: Rect; area: number } | null = null;
+      const otsu = shot.grayscale().threshold("otsu");
+      for (const inverted of [false, true]) {
+        const mask = inverted ? otsu.invert() : otsu;
+        const blobs = await mask.components({
+          minimumPixels: Math.round(shot.width * shot.height * 0.02),
           signal,
         });
-        const candidates = components.filter((c) => {
-          const [, , w, h] = c.frame;
-          const share = c.pixels / (image.width * image.height);
-          return share > 0.0003 && share < 0.05 && w / h > 0.4 && w / h < 2.5;
-        });
-        for (const c of candidates) {
-          const [, , w, h] = c.frame;
-          addToPool({
-            x: toPt(offsetX + c.centroid[0] * scaleBack, "x"),
-            y: toPt(offsetY + c.centroid[1] * scaleBack, "y"),
-            w: toPt(w * scaleBack, "x"),
-            h: toPt(h * scaleBack, "y"),
-            rounds: 1,
-          });
+        for (const blob of blobs) {
+          const [fx, fy, fw, fh] = blob.frame;
+          const wf = fw / shot.width;
+          const hf = fh / shot.height;
+          if (wf < 0.28 || wf > 0.65 || hf < 0.3 || hf > 0.65) {
+            continue;
+          }
+          const aspect = fw / fh;
+          if (aspect < 1.2 || aspect > 2.6) {
+            continue;
+          }
+          const cx = (fx + fw / 2) / shot.width;
+          const cy = (fy + fh / 2) / shot.height;
+          if (cx < 0.3 || cx > 0.7 || cy < 0.15 || cy > 0.65) {
+            continue;
+          }
+          const area = fw * fh;
+          if (!bestPanel || area > bestPanel.area) {
+            bestPanel = { frame: blob.frame, area };
+          }
         }
+      }
+      if (bestPanel) {
+        const [fx, fy, fw, fh] = bestPanel.frame;
+        const ex = Math.max(0, Math.round(fx - fw * 0.02));
+        const ey = Math.max(0, Math.round(fy - fh * 0.02));
+        const regionRect: [number, number, number, number] = [
+          ex,
+          ey,
+          Math.min(Math.round(fw * 1.04), shot.width - ex),
+          Math.min(Math.round(fh * 1.04), shot.height - ey),
+        ];
+        const px = toPtX(fx);
+        const py = toPtY(fy);
+        const pw = toPtX(fw);
+        const ph = toPtY(fh);
+        // The lattice sits inside the panel with fixed fractional
+        // margins: key 1's center is inset from the panel's top-left,
+        // and the pitches are fixed shares of the panel's size.
+        const panelPrior: Calibration = {
+          x0: Math.round(px + pw * 0.077),
+          y0: Math.round(py + ph * 0.115),
+          dx: Math.round(pw * 0.211),
+          dy: Math.round(ph * 0.295),
+        };
         lines.push(
-          `${label} ${inverted ? "inverted" : "normal"}${variantName === "dilated" ? "+dilate" : ""}: ${components.length} components, ${candidates.length} key-like`,
+          `${tag} 面板定位：找到（x ${px}、y ${py}、宽 ${pw}、高 ${ph} pt），推算起点 x0 ${panelPrior.x0}、y0 ${panelPrior.y0}、dx ${panelPrior.dx}、dy ${panelPrior.dy}${isPlausibleCalibration(panelPrior, size.width, size.height) ? "。" : "（不合键尺寸，改用保存的校准当起点）。"}`,
         );
+        return {
+          toPtX,
+          toPtY,
+          regionRect,
+          regionLabel: "panel",
+          band: { x0: px, y0: py, x1: px + pw, y1: py + ph },
+          panelPrior,
+        };
+      }
+      lines.push(`${tag} 面板定位：没找到明显的面板，按全图＋面板带找键。`);
+      return {
+        toPtX,
+        toPtY,
+        regionRect: [
+          Math.round(shot.width * 0.12),
+          Math.round(shot.height * 0.02),
+          Math.round(shot.width * 0.8),
+          Math.round(shot.height * 0.8),
+        ],
+        regionLabel: "band",
+      };
+    };
+
+    const collectFrom = async (
+      label: string,
+      base: RasterImage,
+      offsetX: number,
+      offsetY: number,
+      withUpscale: boolean,
+      ctx: ShotCtx,
+    ) => {
+      const levels: { img: RasterImage; back: number; suffix: string }[] = [
+        { img: base, back: 1, suffix: "" },
+      ];
+      if (withUpscale) {
+        levels.push({ img: base.resize(2), back: 0.5, suffix: "@2x" });
+      }
+      for (const { img, back, suffix } of levels) {
+        const gray = img.grayscale();
+        const thresholds: { level: number | "otsu"; name: string }[] = [
+          { level: "otsu", name: "otsu" },
+        ];
+        if (wide) {
+          thresholds.push(
+            { level: 0.35, name: "0.35" },
+            { level: 0.65, name: "0.65" },
+          );
+        }
+        for (const { level, name } of thresholds) {
+          const binary = gray.threshold(level);
+          for (const inverted of [false, true]) {
+            const oriented = inverted ? binary.invert() : binary;
+            const variants: { img: RasterImage; suffix: string }[] =
+              level === "otsu"
+                ? [
+                    { img: oriented, suffix: "" },
+                    { img: oriented.dilate(1), suffix: "+dilate" },
+                  ]
+                : [{ img: oriented, suffix: "" }];
+            for (const variant of variants) {
+              const components = await variant.img.components({
+                minimumPixels: Math.max(
+                  4,
+                  Math.round(img.width * img.height * 0.0002),
+                ),
+                signal,
+              });
+              let kept = 0;
+              for (const c of components) {
+                const [, , w, h] = c.frame;
+                const share = c.pixels / (img.width * img.height);
+                if (
+                  share <= 0.0003 ||
+                  share >= 0.05 ||
+                  w / h <= 0.4 ||
+                  w / h >= 2.5
+                ) {
+                  continue;
+                }
+                kept += 1;
+                const entry: PoolEntry = {
+                  x: ctx.toPtX(offsetX + c.centroid[0] * back),
+                  y: ctx.toPtY(offsetY + c.centroid[1] * back),
+                  w: ctx.toPtX(w * back),
+                  h: ctx.toPtY(h * back),
+                  rounds: 1,
+                  paired: false,
+                };
+                raw.push(entry);
+                addToPool(entry);
+              }
+              lines.push(
+                `${tag} ${label}${suffix} ${name}${inverted ? " inverted" : ""}${variant.suffix}: ${components.length} components, ${kept} key-like`,
+              );
+            }
+          }
+        }
+      }
+    };
+
+    for (let s = 0; s < 2; s++) {
+      if (s > 0) {
+        await sleep(600, { signal });
+      }
+      let shot = await device.screenshot({ signal });
+      let rotated = false;
+      if (shot.height > shot.width) {
+        // Portrait screenshot of a landscape game: rotate it upright
+        // so all geometry below works in landscape coordinates.
+        shot = shot.rotate(90);
+        rotated = true;
+      }
+      const dims = `${shot.width}x${shot.height}`;
+      if (!ctxCache || ctxCache.key !== dims) {
+        lines.push(`${tag} 截图 ${dims}px${rotated ? "（竖屏，已旋转 90°）" : ""}。`);
+        const ctx = await buildCtx(shot);
+        ctxCache = { key: dims, ctx };
+      }
+      const ctx = ctxCache.ctx;
+      if (s === 0) {
+        if (
+          ctx.panelPrior &&
+          isPlausibleCalibration(ctx.panelPrior, size.width, size.height)
+        ) {
+          prior = ctx.panelPrior;
+        }
+        band = ctx.band;
+      }
+      await collectFrom(
+        ctx.regionLabel,
+        shot.crop(ctx.regionRect),
+        ctx.regionRect[0],
+        ctx.regionRect[1],
+        true,
+        ctx,
+      );
+      await collectFrom("full", shot, 0, 0, false, ctx);
+    }
+
+    // Dual feature: a real key is a frame ring with a smaller symbol
+    // (circle/diamond) concentric inside it. Mark pool entries that
+    // have such a partner among all raw candidates.
+    for (const entry of pool) {
+      const tol = Math.max(2, entry.w * 0.18);
+      for (const other of raw) {
+        if (other === entry) {
+          continue;
+        }
+        if (
+          Math.abs(other.x - entry.x) > tol ||
+          Math.abs(other.y - entry.y) > tol
+        ) {
+          continue;
+        }
+        if (other.w >= entry.w * 0.25 && other.w <= entry.w * 0.65) {
+          entry.paired = true;
+          break;
+        }
       }
     }
-  };
-  await collect("full", shot, 0, 0, 1);
-  const region: [number, number, number, number] = [
-    Math.round(shot.width * 0.15),
-    Math.round(shot.height * 0.02),
-    Math.round(shot.width * 0.75),
-    Math.round(shot.height * 0.78),
-  ];
-  const crop = shot.crop(region).resize(2);
-  await collect("crop", crop, region[0], region[1], 0.5);
-
-  const stable = pool.filter((entry) => entry.rounds >= 2);
-  lines.push(`候选池 ${pool.length} 个，其中 ${stable.length} 个在至少两轮里都出现（稳定候选）。`);
-  const fitPool = stable.length >= 10 ? stable : pool;
-  const fit = fitLattice(fitPool, size.width, size.height, prior);
-  if (!fit || fit.found < 12) {
+    const stable = pool.filter((entry) => entry.rounds >= 2);
+    const pairedCount = pool.filter((entry) => entry.paired).length;
     lines.push(
-      `自动识别没锁定键格（最佳格点命中 ${fit ? fit.found : 0}/15），坐标未改。可以换个干净背景再试，或用下面的手动校准对准。`,
+      `${tag} 候选池 ${pool.length} 个，其中 ${stable.length} 个在至少两轮里都出现（稳定候选），${pairedCount} 个带内符号。`,
     );
-    return { text: lines.join("\n"), fit: null };
+    // Regression guard from 0.3.9: prefer the cross-round-stable
+    // subset; fall back to the full pool when it cannot lock.
+    let fit: GridFit | null = null;
+    if (stable.length >= 10) {
+      fit = fitLattice(stable, size.width, size.height, prior, wide, band);
+    }
+    if (!fit || fit.found < 12) {
+      const fullFit = fitLattice(pool, size.width, size.height, prior, wide, band);
+      if (fullFit && (!fit || fullFit.found > fit.found)) {
+        fit = fullFit;
+      }
+    }
+    return fit;
+  };
+
+  const first = await runAttempt(false, "第一轮");
+  if (first && first.found >= 13) {
+    return succeed(first);
   }
   lines.push(
-    `识别到键格（命中 ${fit.found}/15）：x0 ${fit.cal.x0}、y0 ${fit.cal.y0}、dx ${fit.cal.dx}、dy ${fit.cal.dy}。正在逐键试弹（第 1 键到第 15 键，逐行从左到右，每个约 0.35 秒）——先看发亮顺序对不对，这组坐标还没保存；试弹对了，回到本页点「保存识别到的坐标」。`,
+    `第一轮最佳命中 ${first ? first.found : 0}/15，没到 13，自动换参数再认一轮。`,
   );
-  for (let key = 0; key < 15; key++) {
-    await input.tap(keyPoint(fit.cal, key), { signal });
-    await sleep(350, { signal });
+  const second = await runAttempt(true, "第二轮");
+  const best = second && (!first || second.found > first.found) ? second : first;
+  if (best && best.found >= 12) {
+    return succeed(best);
   }
-  lines.push("逐键试弹完成。");
-  return { text: lines.join("\n"), fit: fit.cal };
+  lines.push(
+    `自动识别没锁定键格（最佳格点命中 ${best ? best.found : 0}/15），坐标没改。换个背景干净点的地方、把面板打开等一秒再试。`,
+  );
+  return { text: lines.join("\n"), fit: null };
 };
 
 export default defineExtension({
@@ -719,18 +1062,6 @@ export default defineExtension({
       run: (_, { signal }) => runDetect(signal),
     }),
 
-    tapkey: defineAction({
-      title: "Tap one key with a given calibration (manual calibration)",
-      input: tapKeyInput,
-      output: report,
-      run: async ({ cal, key }, { signal }) => {
-        const launch = await launchSky(signal);
-        const index = Math.min(14, Math.max(0, Math.round(key)));
-        await input.tap(keyPoint(cal, index), { signal });
-        return `已试弹第 ${index + 1} 键（坐标 ${keyPoint(cal, index).join(", ")}）；${launch}`;
-      },
-    }),
-
     savecal: defineAction({
       title: "Save a calibration confirmed by the user",
       input: calibration,
@@ -748,6 +1079,51 @@ export default defineExtension({
         };
         await writeCalibration(clean);
         return `校准已保存：x0 ${clean.x0}、y0 ${clean.y0}、dx ${clean.dx}、dy ${clean.dy}`;
+      },
+    }),
+
+    setnotify: defineAction({
+      title: "Set the notification address from the clipboard (Bark/ntfy)",
+      output: report,
+      run: async (_, { signal }) => {
+        const text = ((await device.pasteboard({ signal })) ?? "").trim();
+        if (!text) {
+          return "剪贴板是空的：先在 Bark 或 ntfy 里复制你的推送地址，再点这个按钮。";
+        }
+        let parsed: URL | null = null;
+        try {
+          parsed = new URL(text);
+        } catch {
+          parsed = null;
+        }
+        const accepted =
+          parsed !== null &&
+          parsed.protocol === "https:" &&
+          (parsed.hostname === "api.day.app" ||
+            parsed.hostname === "ntfy.sh" ||
+            parsed.hostname.endsWith(".ntfy.sh") ||
+            text.includes("day.app"));
+        if (!parsed || !accepted) {
+          return `剪贴板里的内容不像推送地址（要以 https:// 开头，Bark 或 ntfy 的地址）。读到的是：${text.slice(0, 60)}`;
+        }
+        await writeNotifyUrl(text.replace(/\/+$/, ""));
+        const test = await pushNotify(
+          "光遇弹琴探针",
+          "通知设置好了：以后识别成功会像这样通知你。",
+        );
+        if (test === "通知已发送") {
+          return "通知地址已保存：以后识别成功会发一条系统通知到这台手机。已发送测试通知，看手机顶部有没有横幅。";
+        }
+        return `通知地址已保存：以后识别成功会发一条系统通知到这台手机。发送失败：${test.replace(/^通知发送失败/, "")} — 地址先存下了。`;
+      },
+    }),
+
+    clearnotify: defineAction({
+      title: "Turn recognition notifications off",
+      output: report,
+      run: async () => {
+        await writeNotifyUrl("");
+        return "通知已关闭。";
       },
     }),
   },
