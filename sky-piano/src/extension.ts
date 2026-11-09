@@ -39,7 +39,7 @@ import {
 } from "./storage";
 
 /**
- * Sky Piano 0.2.0 - the formal version as a test build, per Grace's
+ * Sky Piano 0.2.1 - second-level library pages, swipe-to-delete, per Grace's
  * call to skip the staged channel checks and ship the library at
  * once: built-in library (1,623 songs in assets), my library
  * (clipboard / file imports, persisted), queue, resident player
@@ -49,7 +49,7 @@ import {
  * domestic mirrors.
  */
 
-const VERSION = "0.2.0";
+const VERSION = "0.2.1";
 const FEED_URL =
   "https://github.com/soci-art/Sky-Piano/releases/latest/download/swiplets.json";
 const FEED_MIRRORS = [

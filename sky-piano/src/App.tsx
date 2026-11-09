@@ -6,6 +6,7 @@ import {
   NavigationLink,
   NavigationStack,
   Section,
+  SwipeActions,
   Text,
   TextField,
   Toggle,
@@ -31,7 +32,7 @@ const strings: typeof locales.en = Object.assign(
 
 const piano = actions<typeof extension>();
 
-const VERSION = "0.2.0";
+const VERSION = "0.2.1";
 const LIST_LIMIT = 30;
 
 interface SongEntry {
@@ -49,12 +50,15 @@ const stateText = (state: string) =>
   state === "playing" ? "播放中" : state === "paused" ? "已暂停" : "待机";
 
 export default function App() {
-  // Formal version 0.2.0 (test build). The page deliberately stays
-  // inside the component set already proven on Grace's phone by the
-  // official swiplets and the probe: Host, NavigationStack, List,
-  // Section, Text, Button, Toggle, NavigationLink/Destination and
-  // TextField - nothing else. Lists are capped server-side because
-  // this List renders every row it is given.
+  // Formal version 0.2.1. Main page: status, import, library entry
+  // rows, play entry row + transport buttons, speed, dot help. The
+  // libraries and the full queue live on second-level pages
+  // (NavigationLink/Destination, same pattern as the tutorial).
+  // Built-in library page is search-only (no default listing);
+  // deletions use the native SwipeActions component - the one new
+  // component in this build, isolated to delete affordances so a
+  // failure there cannot break playback. Lists stay capped
+  // server-side because this List renders every row it is given.
   const service = useService<typeof extension>();
   const [lines, setLines] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
@@ -65,6 +69,9 @@ export default function App() {
   const [speed, setSpeedState] = useState(1);
   const [builtin, setBuiltin] = useState<SongEntry[]>([]);
   const [builtinTotal, setBuiltinTotal] = useState(0);
+  const [searched, setSearched] = useState("");
+  const [nowPlaying, setNowPlaying] = useState("");
+  const [queuePos, setQueuePos] = useState(0);
   const [mine, setMine] = useState<SongEntry[]>([]);
   const [mineTotal, setMineTotal] = useState(0);
   const [queue, setQueue] = useState<QueueRow[]>([]);
@@ -86,10 +93,14 @@ export default function App() {
   };
 
   const loadBuiltin = (query: string) => {
+    if (!query.trim()) {
+      return;
+    }
     piano
       .searchbuiltin({ query, limit: LIST_LIMIT })
       .then((list) => {
         if (list) {
+          setSearched(query.trim());
           setBuiltin(list.entries);
           setBuiltinTotal(list.total);
         }
@@ -130,10 +141,12 @@ export default function App() {
         setFeedVersion(view.feedVersion);
         setCalText(view.calText);
         setSpeedState(view.speed);
-        const playing =
-          view.state === "playing" || view.state === "paused"
-            ? `《${view.song}》（第 ${view.queueIndex}/${view.queueTotal} 首，已弹 ${view.notesPlayed} 音）`
-            : "没有在播的歌";
+        const active = view.state === "playing" || view.state === "paused";
+        setNowPlaying(active ? view.song : "");
+        setQueuePos(active ? view.queueIndex : 0);
+        const playing = active
+          ? `《${view.song}》（第 ${view.queueIndex}/${view.queueTotal} 首，已弹 ${view.notesPlayed} 音）`
+          : "没有在播的歌";
         const age =
           view.heartbeatAge === null
             ? "服务无心跳"
@@ -151,7 +164,6 @@ export default function App() {
 
   useEffect(() => {
     refreshStatus(false);
-    loadBuiltin("");
     loadMine("");
     loadQueue();
     timer.current = setInterval(() => refreshStatus(false), 15000);
@@ -284,89 +296,26 @@ export default function App() {
             />
           </Section>
 
-          <Section title={`${strings.builtin} · ${builtinTotal || 1623} 首`}>
-            <TextField
-              placeholder="搜索内置歌曲（歌名或作者）"
-              text={builtinSearch}
-            />
-            <Button
-              label="搜索"
-              onPress={() => loadBuiltin(builtinSearch.value)}
-            />
-            <Text>{strings.builtinHint}</Text>
-            {builtin.map((song) => (
-              <Button
-                key={song.id}
-                label={`《${song.name}》 ${song.meta}`}
-                onPress={() =>
-                  step("加入队列", async () => {
-                    const message = await piano.queueadd(song.id);
-                    loadQueue();
-                    return message ?? "";
-                  })
-                }
-              />
-            ))}
-            <Button
-              label={strings.builtinCheck}
-              onPress={() => step("检测曲库更新", () => piano.checklibupdate())}
-            />
-          </Section>
-
-          <Section title={`${strings.library} · ${mineTotal} 首`}>
-            <TextField placeholder="搜索我的歌曲" text={mySearch} />
-            <Button label="搜索" onPress={() => loadMine(mySearch.value)} />
-            {mine.length === 0 ? <Text>{strings.libraryEmpty}</Text> : null}
-            {mine.map((song) => (
-              <Button
-                key={song.id}
-                label={`《${song.name}》 ${song.meta}（点＝加入队列）`}
-                onPress={() =>
-                  step("加入队列", async () => {
-                    const message = await piano.queueadd(song.id);
-                    loadQueue();
-                    return message ?? "";
-                  })
-                }
-              />
-            ))}
-            {mine.map((song) => (
-              <Button
-                key={`del-${song.id}`}
-                label={`删除《${song.name}》`}
-                onPress={() =>
-                  step("删除", async () => {
-                    await piano.deletemine(song.id);
-                    loadMine(mySearch.value);
-                    return `已从我的曲库删除《${song.name}》`;
-                  })
-                }
-              />
-            ))}
-          </Section>
-
-          <Section title={`${strings.queue} · ${queue.length} 首`}>
-            {queue.length === 0 ? <Text>{strings.queueEmpty}</Text> : null}
-            {queue.map((song, index) => (
-              <Text key={index}>
-                {index + 1}. 《{song.name}》 {song.meta}
+          <Section title={strings.library}>
+            <NavigationLink value="builtinlib">
+              <Text>
+                {strings.builtin}（{builtinTotal || 1623} 首）
               </Text>
-            ))}
-            {queue.map((song, index) => (
-              <Button
-                key={`rm-${index}`}
-                label={`删除第 ${index + 1} 首《${song.name}》`}
-                onPress={() =>
-                  step("删除队列项", async () => {
-                    const view = await piano.queueremove(index);
-                    if (view) {
-                      setQueue(view.entries);
-                    }
-                    return `已从队列删除《${song.name}》`;
-                  })
-                }
-              />
-            ))}
+            </NavigationLink>
+            <NavigationLink value="minelib">
+              <Text>
+                {strings.library}（{mineTotal} 首）
+              </Text>
+            </NavigationLink>
+          </Section>
+
+          <Section title="播放">
+            <NavigationLink value="queuepage">
+              <Text>
+                播放列表（{queue.length} 首
+                {nowPlaying ? ` · 播放中：《${nowPlaying}》` : ""}）
+              </Text>
+            </NavigationLink>
             <Button
               label={strings.play}
               onPress={() => step("播放", () => piano.play())}
@@ -382,18 +331,6 @@ export default function App() {
             <Button
               label="停止"
               onPress={() => step("停止", () => piano.stop())}
-            />
-            <Button
-              label="清空队列"
-              onPress={() =>
-                step("清空队列", async () => {
-                  const view = await piano.queueclear();
-                  if (view) {
-                    setQueue(view.entries);
-                  }
-                  return "队列已清空";
-                })
-              }
             />
           </Section>
 
@@ -457,6 +394,127 @@ export default function App() {
                 GitHub（带国内直连镜像兜底）；提示有新版时，去 Swipt
                 的仓库页刷新订阅即可更新。
               </Text>
+            </Section>
+          </List>
+        </NavigationDestination>
+
+        <NavigationDestination value="builtinlib">
+          <List modifiers={[navigationTitle(strings.builtin)]}>
+            <Section>
+              <TextField placeholder="搜索歌名或作者" text={builtinSearch} />
+              <Button
+                label="搜索"
+                onPress={() => loadBuiltin(builtinSearch.value)}
+              />
+              <Text>{strings.builtinHint}</Text>
+            </Section>
+            {searched ? (
+              <Section title={`搜索「${searched}」 · 共 ${builtinTotal} 首`}>
+                {builtin.length === 0 ? (
+                  <Text>没搜到——换个歌名或作者试试。</Text>
+                ) : null}
+                {builtin.map((song) => (
+                  <Button
+                    key={song.id}
+                    label={`《${song.name}》 ${song.meta}`}
+                    onPress={() =>
+                      step("加入队列", async () => {
+                        const message = await piano.queueadd(song.id);
+                        loadQueue();
+                        return message ?? "";
+                      })
+                    }
+                  />
+                ))}
+              </Section>
+            ) : null}
+            <Section>
+              <Button
+                label={strings.builtinCheck}
+                onPress={() =>
+                  step("检测曲库更新", () => piano.checklibupdate())
+                }
+              />
+            </Section>
+          </List>
+        </NavigationDestination>
+
+        <NavigationDestination value="minelib">
+          <List modifiers={[navigationTitle(strings.library)]}>
+            <Section title={`${strings.library} · ${mineTotal} 首`}>
+              <TextField placeholder="搜索我的歌曲" text={mySearch} />
+              <Button label="搜索" onPress={() => loadMine(mySearch.value)} />
+              {mine.length === 0 ? <Text>{strings.libraryEmpty}</Text> : null}
+              {mine.map((song) => (
+                <SwipeActions key={song.id}>
+                  <Button
+                    label={`《${song.name}》 ${song.meta}（点＝加入队列）`}
+                    onPress={() =>
+                      step("加入队列", async () => {
+                        const message = await piano.queueadd(song.id);
+                        loadQueue();
+                        return message ?? "";
+                      })
+                    }
+                  />
+                  <SwipeActions.Actions edge="trailing">
+                    <Button
+                      label="删除"
+                      onPress={() =>
+                        step("删除", async () => {
+                          await piano.deletemine(song.id);
+                          loadMine(mySearch.value);
+                          return `已从我的曲库删除《${song.name}》`;
+                        })
+                      }
+                    />
+                  </SwipeActions.Actions>
+                </SwipeActions>
+              ))}
+            </Section>
+          </List>
+        </NavigationDestination>
+
+        <NavigationDestination value="queuepage">
+          <List modifiers={[navigationTitle("播放列表")]}>
+            <Section title={`共 ${queue.length} 首 · 按顺序播放 · 左划删除`}>
+              {queue.length === 0 ? <Text>{strings.queueEmpty}</Text> : null}
+              {queue.map((song, index) => (
+                <SwipeActions key={index}>
+                  <Text>
+                    {index + 1}. 《{song.name}》 {song.meta}
+                    {nowPlaying && queuePos === index + 1 ? " · 播放中" : ""}
+                  </Text>
+                  <SwipeActions.Actions edge="trailing">
+                    <Button
+                      label="删除"
+                      onPress={() =>
+                        step("删除队列项", async () => {
+                          const view = await piano.queueremove(index);
+                          if (view) {
+                            setQueue(view.entries);
+                          }
+                          return `已从队列删除《${song.name}》`;
+                        })
+                      }
+                    />
+                  </SwipeActions.Actions>
+                </SwipeActions>
+              ))}
+            </Section>
+            <Section>
+              <Button
+                label="清空队列"
+                onPress={() =>
+                  step("清空队列", async () => {
+                    const view = await piano.queueclear();
+                    if (view) {
+                      setQueue(view.entries);
+                    }
+                    return "队列已清空";
+                  })
+                }
+              />
             </Section>
           </List>
         </NavigationDestination>
