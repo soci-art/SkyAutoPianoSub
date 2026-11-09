@@ -13,7 +13,8 @@
     }
   },
   "workspaces": [
-    "sky-piano-probe"
+    "sky-piano-probe",
+    "sky-piano"
   ],
   "scripts": {
     "build": "bun run --filter '*' build",

@@ -1,0 +1,32 @@
+{
+  "name": "sky-piano",
+  "private": true,
+  "version": "0.1.0",
+  "scripts": {
+    "build": "swipt project build",
+    "check": "tsc"
+  },
+  "devDependencies": {
+    "@expo/ui": "~58.0.26",
+    "@swipt/api": "0.1.0-nightly.74",
+    "@swipt/cli": "0.1.0-nightly.74",
+    "@types/react": "~19.3.0",
+    "react": "19.3.0",
+    "typescript": "^7.0.2"
+  },
+  "swiplet": {
+    "app": "./src/App.tsx",
+    "extension": "./src/extension.ts",
+    "icon": {
+      "color": "purple",
+      "symbol": "pianokeys"
+    },
+    "id": "sky-piano",
+    "localizedNames": {
+      "zh-Hans": "光遇弹琴",
+      "zh-Hant": "光遇彈琴"
+    },
+    "name": "Sky Piano",
+    "updateURL": "https://github.com/soci-art/Sky-Piano/releases/latest/download/swiplets.json"
+  }
+}
