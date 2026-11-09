@@ -7,13 +7,7 @@ import {
   keyPoint,
   type Calibration,
 } from "./keys";
-import {
-  readCalibration,
-  readCommand,
-  readResult,
-  writeResult,
-  type ProbeCommand,
-} from "./storage";
+import { readCalibration } from "./storage";
 
 /** A chord finger stays down this long: first sample presses, last releases. */
 const chordHoldMs = 350;
@@ -23,8 +17,8 @@ const eighthMs = 250;
 const tempoNotes = 16;
 /** The long-press probe holds one key for this long. */
 const sustainMs = 1_000;
-/** How often the service loop looks for a queued probe command. */
-const pollMs = 300;
+/** Short countdown before firing (0.3.1 diagnostic build). */
+const countdownMs = 1_000;
 
 const calibrationJsonSchema = {
   type: "object",
@@ -46,6 +40,18 @@ const calibration: Schema<Calibration> = {
     jsonSchema: {
       input: () => calibrationJsonSchema,
       output: () => calibrationJsonSchema,
+    },
+  },
+};
+
+const report: Schema<string> = {
+  "~standard": {
+    version: 1,
+    vendor: "sky-piano-probe",
+    validate: (value) => ({ value: value as string }),
+    jsonSchema: {
+      input: () => ({ type: "string" }),
+      output: () => ({ type: "string" }),
     },
   },
 };
@@ -85,6 +91,7 @@ const infoResult: Schema<{ width: number; height: number; saved: Calibration | n
 // Plays a 1-3-5 chord (keys 0, 2, 4) twice, each finger's path starts at
 // ms 0 (press) and ends at ms 350 (release).
 const runChord = async (cal: Calibration, signal: AbortSignal) => {
+  await sleep(countdownMs, { signal });
   const keys = [0, 2, 4];
   for (let round = 0; round < 2; round++) {
     const started = Date.now();
@@ -109,6 +116,7 @@ const runChord = async (cal: Calibration, signal: AbortSignal) => {
 // Plays keys 1-8 ascending, twice, on an absolute schedule and reports
 // the measured start time of every tap against its ideal time.
 const runTempo = async (cal: Calibration, signal: AbortSignal) => {
+  await sleep(countdownMs, { signal });
   const offsets: number[] = [];
   const start = Date.now();
   for (let i = 0; i < tempoNotes; i++) {
@@ -128,6 +136,7 @@ const runTempo = async (cal: Calibration, signal: AbortSignal) => {
 // A single finger whose first sample presses key 1 and whose last
 // sample, 1000 ms later, releases it.
 const runSustain = async (cal: Calibration, signal: AbortSignal) => {
+  await sleep(countdownMs, { signal });
   const [x, y] = keyPoint(cal, 0);
   const started = Date.now();
   await input.touch([[[x, y, 0], [x, y, sustainMs]]], { signal });
@@ -141,6 +150,7 @@ const runSustain = async (cal: Calibration, signal: AbortSignal) => {
 // never taps anything; the reported centroids show whether a real
 // auto-calibration could work on this device and instrument.
 const runDetect = async (signal: AbortSignal) => {
+  await sleep(countdownMs, { signal });
   const { screen } = await device.info({ signal });
   const shot = await device.screenshot({ signal });
   const toPoints = (value: number, axis: "x" | "y") =>
@@ -184,19 +194,6 @@ const runDetect = async (signal: AbortSignal) => {
   return lines.join("\n");
 };
 
-const runProbe = (command: ProbeCommand, signal: AbortSignal) => {
-  switch (command.kind) {
-    case "chord":
-      return runChord(command.cal, signal);
-    case "tempo":
-      return runTempo(command.cal, signal);
-    case "sustain":
-      return runSustain(command.cal, signal);
-    case "detect":
-      return runDetect(signal);
-  }
-};
-
 export default defineExtension({
   actions: {
     info: defineAction({
@@ -220,44 +217,33 @@ export default defineExtension({
         return defaultCalibration(screen.width, screen.height);
       },
     }),
-  },
 
-  // The probes run here, in the persistent service, never in an
-  // interface action call: the interface only writes command.json and
-  // reads result.json back. The service waits until the command's
-  // fireAt time (the user's window to switch to Sky), executes the
-  // probe, and records the outcome.
-  run: async ({ signal }) => {
-    let lastId = (await readResult())?.id ?? 0;
-    while (!signal.aborted) {
-      try {
-        const command = await readCommand();
-        if (command && command.id > lastId) {
-          const wait = command.fireAt - Date.now();
-          if (wait > 0) {
-            await sleep(wait, { signal });
-          }
-          let text: string;
-          let ok = true;
-          try {
-            text = await runProbe(command, signal);
-          } catch (error) {
-            ok = false;
-            text = String(error);
-          }
-          lastId = command.id;
-          await writeResult({ id: command.id, ok, text });
-        }
-      } catch {
-        if (signal.aborted) {
-          break;
-        }
-      }
-      try {
-        await sleep(pollMs, { signal });
-      } catch {
-        break;
-      }
-    }
+    chord: defineAction({
+      title: "Probe: three-finger chord",
+      input: calibration,
+      output: report,
+      run: (cal, { signal }) => runChord(cal, signal),
+    }),
+
+    tempo: defineAction({
+      title: "Probe: 120 BPM eighth notes",
+      input: calibration,
+      output: report,
+      run: (cal, { signal }) => runTempo(cal, signal),
+    }),
+
+    sustain: defineAction({
+      title: "Probe: one-second long press",
+      input: calibration,
+      output: report,
+      run: (cal, { signal }) => runSustain(cal, signal),
+    }),
+
+    detect: defineAction({
+      title: "Probe: auto-detect keys from a screenshot",
+      input: calibration,
+      output: report,
+      run: (_, { signal }) => runDetect(signal),
+    }),
   },
 });
