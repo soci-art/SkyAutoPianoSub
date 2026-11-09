@@ -26,7 +26,7 @@ const strings: typeof locales.en = Object.assign(
 
 const probe = actions<typeof extension>();
 
-const VERSION = "0.3.8";
+const VERSION = "0.3.9";
 /** Her phone's logical size, read successfully by 0.2.1. */
 const FALLBACK_SCREEN = { width: 932, height: 430 };
 // Fallback calibration, used until the page learns the saved one (a
@@ -50,6 +50,12 @@ export default function App() {
   const [cal, setCal] = useState<Calibration>(CAL);
   const [lines, setLines] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
+  // Manual calibration (0.3.9, plan B): the selected key for test
+  // taps, nudged entirely with buttons - no text fields come back.
+  const [selKey, setSelKey] = useState(0);
+  // A recognized grid waiting for Grace's confirmation (plan A):
+  // the recognize action never saves by itself anymore.
+  const [fit, setFit] = useState<Calibration | null>(null);
 
   const note = (line: string) => setLines((old) => [...old, line]);
 
@@ -98,7 +104,7 @@ export default function App() {
                   if (info.saved) {
                     setCal(info.saved);
                   }
-                  return `2 设备信息：通（${info.width} × ${info.height}）${info.saved ? "，已载入识别校准" : ""}`;
+                  return `2 设备信息：通（${info.width} × ${info.height}）${info.saved ? "，已载入保存的校准" : ""}${info.healed ? "；旧校准数值异常（疑似误识别），已自动恢复为实测默认值" : ""}`;
                 })
               }
             />
@@ -117,7 +123,18 @@ export default function App() {
           <Section title={strings.probes}>
             <Button
               label={strings.recognize}
-              onPress={() => step("自动识别", () => probe.recognize())}
+              onPress={() =>
+                step("自动识别", async () => {
+                  const result = await probe.recognize();
+                  if (!result) {
+                    return "自动识别：空结果";
+                  }
+                  if (result.fit) {
+                    setFit(result.fit);
+                  }
+                  return result.text;
+                })
+              }
             />
             <Button
               label={strings.chord}
@@ -130,6 +147,104 @@ export default function App() {
             <Button
               label={strings.sustain}
               onPress={() => step("探针三", () => probe.sustain(cal))}
+            />
+          </Section>
+          {fit ? (
+            <Section title={strings.fitSection}>
+              <Text>
+                {`x0 ${fit.x0} / y0 ${fit.y0} / dx ${fit.dx} / dy ${fit.dy}`}
+              </Text>
+              <Button
+                label={strings.saveFit}
+                onPress={() =>
+                  step("保存识别坐标", async () => {
+                    const text = await probe.savecal(fit);
+                    setCal(fit);
+                    setFit(null);
+                    return text;
+                  })
+                }
+              />
+              <Button
+                label={strings.discardFit}
+                onPress={() => {
+                  setFit(null);
+                  note("已丢弃识别到的坐标，校准没变。");
+                }}
+              />
+            </Section>
+          ) : null}
+          <Section title={strings.manual}>
+            <Text>
+              {`${strings.currentCal}: x0 ${cal.x0} / y0 ${cal.y0} / dx ${cal.dx} / dy ${cal.dy}`}
+            </Text>
+            <Text>{`${strings.selectedKey}: ${selKey + 1}`}</Text>
+            <Button
+              label={strings.prevKey}
+              onPress={() => setSelKey((k) => (k + 14) % 15)}
+            />
+            <Button
+              label={strings.nextKey}
+              onPress={() => setSelKey((k) => (k + 1) % 15)}
+            />
+            <Button
+              label={strings.tapSelected}
+              onPress={() =>
+                step("试弹", () => probe.tapkey({ cal, key: selKey }))
+              }
+            />
+            <Button
+              label={strings.moveUp}
+              onPress={() => setCal((c) => ({ ...c, y0: c.y0 - 4 }))}
+            />
+            <Button
+              label={strings.moveDown}
+              onPress={() => setCal((c) => ({ ...c, y0: c.y0 + 4 }))}
+            />
+            <Button
+              label={strings.moveLeft}
+              onPress={() => setCal((c) => ({ ...c, x0: c.x0 - 4 }))}
+            />
+            <Button
+              label={strings.moveRight}
+              onPress={() => setCal((c) => ({ ...c, x0: c.x0 + 4 }))}
+            />
+            <Button
+              label={strings.colMinus}
+              onPress={() =>
+                setCal((c) => ({ ...c, dx: Math.max(40, c.dx - 2) }))
+              }
+            />
+            <Button
+              label={strings.colPlus}
+              onPress={() => setCal((c) => ({ ...c, dx: c.dx + 2 }))}
+            />
+            <Button
+              label={strings.rowMinus}
+              onPress={() =>
+                setCal((c) => ({ ...c, dy: Math.max(30, c.dy - 2) }))
+              }
+            />
+            <Button
+              label={strings.rowPlus}
+              onPress={() => setCal((c) => ({ ...c, dy: c.dy + 2 }))}
+            />
+            <Button
+              label={strings.save}
+              onPress={() => step("保存校准", () => probe.savecal(cal))}
+            />
+            <Button
+              label={strings.defaults}
+              onPress={() =>
+                step("恢复默认", async () => {
+                  const next = await probe.defaults();
+                  if (next) {
+                    setCal(next);
+                    return `已恢复实测默认：${Math.round(next.x0)}/${Math.round(next.y0)}/${Math.round(next.dx)}/${Math.round(next.dy)}（还没保存，确认后点保存校准）`;
+                  }
+                  return "恢复默认：空结果";
+                })
+              }
             />
           </Section>
           <Section title={strings.hint}>

@@ -4,6 +4,7 @@ import { defineAction, defineExtension, type Schema } from "@swipt/api/swiplet";
 
 import {
   defaultCalibration,
+  isPlausibleCalibration,
   keyPoint,
   type Calibration,
 } from "./keys";
@@ -136,12 +137,12 @@ const infoJsonSchema = {
   additionalProperties: false,
 };
 
-const infoResult: Schema<{ width: number; height: number; saved: Calibration | null }> = {
+const infoResult: Schema<{ width: number; height: number; saved: Calibration | null; healed?: boolean }> = {
   "~standard": {
     version: 1,
     vendor: "sky-piano-probe",
     validate: (value) => ({
-      value: value as { width: number; height: number; saved: Calibration | null },
+      value: value as { width: number; height: number; saved: Calibration | null; healed?: boolean },
     }),
     jsonSchema: {
       input: () => infoJsonSchema,
@@ -185,7 +186,7 @@ const runChord = async (cal: Calibration, signal: AbortSignal) => {
 };
 
 // Probe 2: can repeated taps keep 120 BPM eighth notes (250 ms apart)?
-// Plays keys 1-8 in order (down the first column, then the second), twice,
+// Plays keys 1-8 in order (across the top row, then the middle row), twice,
 // on an absolute schedule and reports every tap's start offset.
 const runTempo = async (cal: Calibration, signal: AbortSignal) => {
   const launch = await launchSky(signal);
@@ -215,69 +216,195 @@ const runSustain = async (cal: Calibration, signal: AbortSignal) => {
   return `sustain probe sent: key 1 held (call took ${Date.now() - started} ms); ${launch}`;
 };
 
-// Auto recognition (Grace's request). 0.3.7 shipped a clustering fit
-// that demanded the candidate centers group into exactly 3 columns and
-// 5 rows; on her device the candidates were there (up to 63 key-like)
-// but scene noise chained the groups together and every round failed.
-// 0.3.8 replaces it with a lattice search: candidate centers from all
-// rounds (normal / inverted / dilated / cropped) are pooled, then the
-// best 3x5 lattice is found by (a) a local search around the prior
-// calibration (the measured defaults, or the last saved one) and (b) a
-// global axis search from candidate pairs. A lattice wins only when at
-// least 12 of its 15 cells have a candidate center nearby; the winner
-// is refined against the assigned centers, saved as the calibration,
-// and verified by tapping all 15 keys in order.
+// Auto recognition (Grace's request), third algorithm (0.3.9,
+// plan A+B approved by Grace). 0.3.7's clustering fit failed on
+// noise; 0.3.8's lattice search was worse: it reported a false
+// 15/15 on a bogus grid (x0 86, y0 80, dx 93, dy 44) and SAVED it.
+// Post-mortem, three stacked causes: (1) the "measured" geometry it
+// searched around was itself wrong — the panel is a landscape 5x3
+// grid with ~76 pt pitch (see keys.ts), outside 0.3.8's step ranges,
+// so the true lattice was never in the search space; (2) with
+// hundreds of pooled noise candidates and a loose occupancy test,
+// some lattice always fills all 15 cells; (3) the least-squares
+// refinement had no bounds and dragged dy to 44, and the result was
+// written to storage with no human confirmation.
+// 0.3.9 guards, per the approved plan:
+// - search ranges rebuilt around the true key size;
+// - a candidate center must be seen by at least two different
+//   processing rounds to count (cross-round stability);
+// - occupancy matching is exclusive: one candidate serves one cell;
+// - matched candidates must agree on size (real keys are uniform);
+// - refinement is clamped to the plausible window and near the
+//   coarse fit;
+// - the fit is NEVER saved by the action: it is returned to the page
+//   and only the explicit "save this grid" button writes it, after
+//   Grace has watched the verification taps.
+// A plausible-window check also heals storage: a saved calibration
+// outside the window (like the bogus 86/80/93/44) is replaced by the
+// measured defaults the next time it is read through loadCalibration.
 interface GridFit {
   cal: Calibration;
   found: number;
 }
 
-type Center = { x: number; y: number };
+interface PoolEntry {
+  x: number;
+  y: number;
+  /** Component frame size in points (keys are near-square). */
+  w: number;
+  h: number;
+  /** How many distinct processing rounds saw this center. */
+  rounds: number;
+}
 
-const dedupeCenters = (centers: Center[], minDist: number): Center[] => {
-  const out: Center[] = [];
-  for (const c of centers) {
-    if (!out.some((o) => Math.abs(o.x - c.x) < minDist && Math.abs(o.y - c.y) < minDist)) {
-      out.push(c);
-    }
-  }
-  return out;
+interface RecognizeResult {
+  text: string;
+  fit: Calibration | null;
+}
+
+const recognizeResultSchema: Schema<RecognizeResult> = {
+  "~standard": {
+    version: 1,
+    vendor: "sky-piano-probe",
+    validate: (value) => ({ value: value as RecognizeResult }),
+    jsonSchema: {
+      input: () => ({ type: "string" }),
+      output: () => ({
+        type: "object",
+        properties: {
+          text: { type: "string" },
+          fit: nullableCalibrationJsonSchema,
+        },
+        required: ["text", "fit"],
+        additionalProperties: false,
+      }),
+    },
+  },
 };
 
-const occupiedCells = (
-  centers: Center[],
+const tapKeyJsonSchema = {
+  type: "object",
+  properties: {
+    cal: calibrationJsonSchema,
+    key: { type: "number" },
+  },
+  required: ["cal", "key"],
+  additionalProperties: false,
+};
+
+const tapKeyInput: Schema<{ cal: Calibration; key: number }> = {
+  "~standard": {
+    version: 1,
+    vendor: "sky-piano-probe",
+    validate: (value) => ({ value: value as { cal: Calibration; key: number } }),
+    jsonSchema: {
+      input: () => tapKeyJsonSchema,
+      output: () => tapKeyJsonSchema,
+    },
+  },
+};
+
+/** Read the saved calibration; heal it if it is implausible. */
+const loadCalibration = async (
+  width: number,
+  height: number,
+): Promise<{ cal: Calibration; healed: boolean }> => {
+  const saved = await readCalibration();
+  if (saved && isPlausibleCalibration(saved, width, height)) {
+    return { cal: saved, healed: false };
+  }
+  const fallback = defaultCalibration(width, height);
+  if (saved) {
+    await writeCalibration(fallback);
+    return { cal: fallback, healed: true };
+  }
+  return { cal: fallback, healed: false };
+};
+
+/**
+ * Exclusive greedy matching: each grid cell claims the nearest
+ * still-unused candidate within tolerance; a candidate can serve
+ * only one cell. Returns the matched entries in key order (null for
+ * unclaimed cells).
+ */
+const matchCells = (
+  pool: PoolEntry[],
   cal: Calibration,
   tolX: number,
   tolY: number,
-): number => {
-  let found = 0;
+): (PoolEntry | null)[] => {
+  const used = new Set<PoolEntry>();
+  const matched: (PoolEntry | null)[] = [];
   for (let key = 0; key < 15; key++) {
     const [x, y] = keyPoint(cal, key);
-    if (centers.some((c) => Math.abs(c.x - x) <= tolX && Math.abs(c.y - y) <= tolY)) {
-      found++;
+    let bestEntry: PoolEntry | null = null;
+    let bestDist = Infinity;
+    for (const entry of pool) {
+      if (used.has(entry)) {
+        continue;
+      }
+      const dx = Math.abs(entry.x - x);
+      const dy = Math.abs(entry.y - y);
+      if (dx <= tolX && dy <= tolY) {
+        const dist = dx * dx + dy * dy;
+        if (dist < bestDist) {
+          bestDist = dist;
+          bestEntry = entry;
+        }
+      }
     }
+    if (bestEntry) {
+      used.add(bestEntry);
+    }
+    matched.push(bestEntry);
   }
-  return found;
+  return matched;
 };
 
-const refineLattice = (centers: Center[], cal: Calibration, tolX: number, tolY: number): Calibration => {
-  const fitAxis = (
-    assigned: { index: number; value: number }[],
-    fallbackStart: number,
-    fallbackStep: number,
+const countMatched = (matched: (PoolEntry | null)[]): number =>
+  matched.filter((entry) => entry !== null).length;
+
+/** Real keys are all the same size; noise blobs are not. */
+const sizeConsistency = (matched: (PoolEntry | null)[]): number => {
+  const sizes = matched
+    .filter((entry): entry is PoolEntry => entry !== null)
+    .map((entry) => entry.w);
+  if (sizes.length === 0) {
+    return 0;
+  }
+  const sorted = [...sizes].sort((a, b) => a - b);
+  const median = sorted[Math.floor(sorted.length / 2)];
+  const consistent = sizes.filter(
+    (w) => Math.abs(w - median) <= median * 0.35,
+  ).length;
+  return consistent / sizes.length;
+};
+
+const refineLattice = (
+  matched: (PoolEntry | null)[],
+  cal: Calibration,
+  width: number,
+  height: number,
+): Calibration => {
+  const axis = (
+    values: { index: number; value: number }[],
+    start: number,
+    step: number,
+    stepMin: number,
+    stepMax: number,
   ): { start: number; step: number } => {
     const groups = new Map<number, number[]>();
-    for (const a of assigned) {
-      const list = groups.get(a.index) ?? [];
-      list.push(a.value);
-      groups.set(a.index, list);
+    for (const v of values) {
+      const list = groups.get(v.index) ?? [];
+      list.push(v.value);
+      groups.set(v.index, list);
     }
-    const means = [...groups.entries()].map(([index, values]) => ({
+    const means = [...groups.entries()].map(([index, list]) => ({
       index,
-      value: values.reduce((a, b) => a + b, 0) / values.length,
+      value: list.reduce((a, b) => a + b, 0) / list.length,
     }));
     if (means.length < 2) {
-      return { start: fallbackStart, step: fallbackStep };
+      return { start, step };
     }
     const n = means.length;
     const meanI = means.reduce((a, m) => a + m.index, 0) / n;
@@ -289,55 +416,58 @@ const refineLattice = (centers: Center[], cal: Calibration, tolX: number, tolY: 
       den += (m.index - meanI) * (m.index - meanI);
     }
     if (den === 0) {
-      return { start: fallbackStart, step: fallbackStep };
+      return { start, step };
     }
-    const step = num / den;
-    return { start: meanV - step * meanI, step };
+    const rawStep = num / den;
+    const clampedStep = Math.min(
+      Math.max(rawStep, step * 0.88, stepMin),
+      step * 1.12,
+      stepMax,
+    );
+    return { start: meanV - clampedStep * meanI, step: clampedStep };
   };
-  const colAssigned: { index: number; value: number }[] = [];
-  const rowAssigned: { index: number; value: number }[] = [];
-  for (const c of centers) {
-    const col = Math.round((c.x - cal.x0) / cal.dx);
-    const row = Math.round((c.y - cal.y0) / cal.dy);
-    if (col < 0 || col > 2 || row < 0 || row > 4) {
-      continue;
+  const colValues: { index: number; value: number }[] = [];
+  const rowValues: { index: number; value: number }[] = [];
+  matched.forEach((entry, key) => {
+    if (!entry) {
+      return;
     }
-    if (Math.abs(c.x - (cal.x0 + col * cal.dx)) <= tolX) {
-      colAssigned.push({ index: col, value: c.x });
-    }
-    if (Math.abs(c.y - (cal.y0 + row * cal.dy)) <= tolY) {
-      rowAssigned.push({ index: row, value: c.y });
-    }
-  }
-  const fx = fitAxis(colAssigned, cal.x0, cal.dx);
-  const fy = fitAxis(rowAssigned, cal.y0, cal.dy);
-  return {
+    colValues.push({ index: key % 5, value: entry.x });
+    rowValues.push({ index: Math.floor(key / 5), value: entry.y });
+  });
+  const fx = axis(colValues, cal.x0, cal.dx, width * 0.055, width * 0.115);
+  const fy = axis(rowValues, cal.y0, cal.dy, height * 0.11, height * 0.24);
+  const refined: Calibration = {
     x0: Math.round(fx.start),
     y0: Math.round(fy.start),
     dx: Math.round(fx.step),
     dy: Math.round(fy.step),
   };
+  return isPlausibleCalibration(refined, width, height) ? refined : cal;
 };
 
 const fitLattice = (
-  rawCenters: Center[],
+  pool: PoolEntry[],
   width: number,
   height: number,
   prior: Calibration,
 ): GridFit | null => {
-  const centers = dedupeCenters(rawCenters, 6);
-  if (centers.length < 10) {
+  if (pool.length < 10) {
     return null;
   }
-  const tolX = width * 0.035;
-  const tolY = height * 0.06;
+  const tolX = width * 0.032;
+  const tolY = height * 0.055;
   const distToPrior = (cal: Calibration) =>
     Math.abs(cal.x0 - prior.x0) + Math.abs(cal.y0 - prior.y0) +
     Math.abs(cal.dx - prior.dx) * 2 + Math.abs(cal.dy - prior.dy) * 2;
   const state: { best: GridFit | null } = { best: null };
   const consider = (cal: Calibration) => {
-    const found = occupiedCells(centers, cal, tolX, tolY);
+    const matched = matchCells(pool, cal, tolX, tolY);
+    const found = countMatched(matched);
     if (found < 10) {
+      return;
+    }
+    if (sizeConsistency(matched) < 0.8) {
       return;
     }
     const current = state.best;
@@ -349,19 +479,17 @@ const fitLattice = (
       state.best = { cal, found };
     }
   };
-  // (a) local search around the prior
-  for (let x0 = prior.x0 - 36; x0 <= prior.x0 + 36; x0 += 6) {
-    for (let dx = prior.dx - 18; dx <= prior.dx + 18; dx += 6) {
-      for (let y0 = prior.y0 - 36; y0 <= prior.y0 + 36; y0 += 6) {
-        for (let dy = prior.dy - 18; dy <= prior.dy + 18; dy += 6) {
+  // (a) local search around the prior, steps in the true size range
+  for (let x0 = prior.x0 - 40; x0 <= prior.x0 + 40; x0 += 5) {
+    for (let dx = Math.max(55, prior.dx - 15); dx <= prior.dx + 15; dx += 5) {
+      for (let y0 = prior.y0 - 30; y0 <= prior.y0 + 30; y0 += 5) {
+        for (let dy = Math.max(45, prior.dy - 15); dy <= prior.dy + 15; dy += 5) {
           consider({ x0, y0, dx, dy });
         }
       }
     }
   }
-  // (b) global axis search: hypothesize (start, step) pairs from
-  // candidate values on each axis, score by covered candidates, then
-  // combine the best hypotheses into full lattices.
+  // (b) global axis search from candidate pairs, same true ranges
   const axisHypotheses = (
     values: number[],
     stepMin: number,
@@ -376,7 +504,7 @@ const fitLattice = (
         if (i === j) {
           continue;
         }
-        for (const divisor of [1, 2]) {
+        for (const divisor of [1, 2, 3, 4]) {
           const step = (values[j] - values[i]) / divisor;
           if (step < stepMin || step > stepMax) {
             continue;
@@ -398,13 +526,13 @@ const fitLattice = (
         }
       }
     }
-    return out.sort((a, b) => b.score - a.score).slice(0, 12);
+    return out.sort((a, b) => b.score - a.score).slice(0, 10);
   };
-  const inBand = centers.filter(
-    (c) => c.x > width * 0.3 && c.y > height * 0.2 && c.y < height * 1.15,
+  const inBand = pool.filter(
+    (c) => c.x > width * 0.12 && c.x < width * 0.9 && c.y > height * 0.02 && c.y < height * 0.8,
   );
-  const xs = axisHypotheses(inBand.map((c) => c.x), width * 0.1, width * 0.2, 3, tolX);
-  const ys = axisHypotheses(inBand.map((c) => c.y), height * 0.18, height * 0.32, 5, tolY);
+  const xs = axisHypotheses(inBand.map((c) => c.x), width * 0.06, width * 0.11, 5, tolX);
+  const ys = axisHypotheses(inBand.map((c) => c.y), height * 0.12, height * 0.23, 3, tolY);
   for (const hx of xs) {
     for (const hy of ys) {
       consider({
@@ -420,22 +548,28 @@ const fitLattice = (
     return null;
   }
   if (winner.found < 12) {
-    // Report the best effort so the caller can show the hit count;
-    // the caller decides whether it is good enough to save.
     return winner;
   }
-  const refined = refineLattice(centers, winner.cal, tolX, tolY);
-  const refinedFound = occupiedCells(centers, refined, tolX, tolY);
-  return refinedFound >= winner.found ? { cal: refined, found: refinedFound } : winner;
+  const matched = matchCells(pool, winner.cal, tolX, tolY);
+  const refined = refineLattice(matched, winner.cal, width, height);
+  const refinedMatched = matchCells(pool, refined, tolX, tolY);
+  const refinedFound = countMatched(refinedMatched);
+  if (refinedFound >= winner.found && sizeConsistency(refinedMatched) >= 0.8) {
+    return { cal: refined, found: refinedFound };
+  }
+  return winner;
 };
 
-const runDetect = async (signal: AbortSignal) => {
+const runDetect = async (signal: AbortSignal): Promise<RecognizeResult> => {
   const launch = await launchSky(signal);
   await sleep(400, { signal });
   const info = await device.info({ signal });
   const size = landscapeSize(info);
-  const prior = (await readCalibration()) ?? defaultCalibration(size.width, size.height);
+  const { cal: prior, healed } = await loadCalibration(size.width, size.height);
   const lines: string[] = [];
+  if (healed) {
+    lines.push("注意：之前存下的校准数值不合键尺寸（疑似误识别），已自动恢复为实测默认值。");
+  }
   const shot = await device.screenshot({ signal });
   lines.push(
     `screenshot ${shot.width}x${shot.height}px, screen ${size.width}x${size.height}pt; ${launch}`,
@@ -445,7 +579,17 @@ const runDetect = async (signal: AbortSignal) => {
       (value * (axis === "x" ? size.width : size.height)) /
         (axis === "x" ? shot.width : shot.height),
     );
-  const pool: Center[] = [];
+  const pool: PoolEntry[] = [];
+  const addToPool = (entry: PoolEntry) => {
+    const near = pool.find(
+      (o) => Math.abs(o.x - entry.x) < 6 && Math.abs(o.y - entry.y) < 6,
+    );
+    if (near) {
+      near.rounds += 1;
+    } else {
+      pool.push(entry);
+    }
+  };
   const collect = async (
     label: string,
     image: Awaited<ReturnType<typeof device.screenshot>>,
@@ -470,9 +614,13 @@ const runDetect = async (signal: AbortSignal) => {
           return share > 0.0003 && share < 0.05 && w / h > 0.4 && w / h < 2.5;
         });
         for (const c of candidates) {
-          pool.push({
+          const [, , w, h] = c.frame;
+          addToPool({
             x: toPt(offsetX + c.centroid[0] * scaleBack, "x"),
             y: toPt(offsetY + c.centroid[1] * scaleBack, "y"),
+            w: toPt(w * scaleBack, "x"),
+            h: toPt(h * scaleBack, "y"),
+            rounds: 1,
           });
         }
         lines.push(
@@ -483,31 +631,33 @@ const runDetect = async (signal: AbortSignal) => {
   };
   await collect("full", shot, 0, 0, 1);
   const region: [number, number, number, number] = [
-    Math.round(shot.width * 0.3),
-    Math.round(shot.height * 0.15),
-    Math.round(shot.width * 0.7),
-    Math.round(shot.height * 0.85),
+    Math.round(shot.width * 0.15),
+    Math.round(shot.height * 0.02),
+    Math.round(shot.width * 0.75),
+    Math.round(shot.height * 0.78),
   ];
   const crop = shot.crop(region).resize(2);
   await collect("crop", crop, region[0], region[1], 0.5);
 
-  const fit = fitLattice(pool, size.width, size.height, prior);
+  const stable = pool.filter((entry) => entry.rounds >= 2);
+  lines.push(`候选池 ${pool.length} 个，其中 ${stable.length} 个在至少两轮里都出现（稳定候选）。`);
+  const fitPool = stable.length >= 10 ? stable : pool;
+  const fit = fitLattice(fitPool, size.width, size.height, prior);
   if (!fit || fit.found < 12) {
     lines.push(
-      `自动识别仍没锁定键格（候选池 ${pool.length} 个，最佳格点命中 ${fit ? fit.found : 0}/15），坐标未改。把面板打开、找纯色背景再试；或把这几行数字发我。`,
+      `自动识别没锁定键格（最佳格点命中 ${fit ? fit.found : 0}/15），坐标未改。可以换个干净背景再试，或用下面的手动校准对准。`,
     );
-    return lines.join("\n");
+    return { text: lines.join("\n"), fit: null };
   }
-  await writeCalibration(fit.cal);
   lines.push(
-    `识别到键格（命中 ${fit.found}/15）：x0 ${fit.cal.x0}、y0 ${fit.cal.y0}、dx ${fit.cal.dx}、dy ${fit.cal.dy}，已存为校准；正在逐键试弹验证（第 1 键到第 15 键，每个约 0.35 秒）。`,
+    `识别到键格（命中 ${fit.found}/15）：x0 ${fit.cal.x0}、y0 ${fit.cal.y0}、dx ${fit.cal.dx}、dy ${fit.cal.dy}。正在逐键试弹（第 1 键到第 15 键，逐行从左到右，每个约 0.35 秒）——先看发亮顺序对不对，这组坐标还没保存；试弹对了，回到本页点「保存识别到的坐标」。`,
   );
   for (let key = 0; key < 15; key++) {
     await input.tap(keyPoint(fit.cal, key), { signal });
     await sleep(350, { signal });
   }
-  lines.push("逐键试弹完成：15 个键从左列最上面往下、逐列点了一遍，对不对看游戏里的发亮顺序。");
-  return lines.join("\n");
+  lines.push("逐键试弹完成。");
+  return { text: lines.join("\n"), fit: fit.cal };
 };
 
 export default defineExtension({
@@ -523,10 +673,12 @@ export default defineExtension({
       output: infoResult,
       run: async (_, { signal }) => {
         const size = landscapeSize(await device.info({ signal }));
+        const { cal, healed } = await loadCalibration(size.width, size.height);
         return {
           width: size.width,
           height: size.height,
-          saved: await readCalibration(),
+          saved: cal,
+          healed,
         };
       },
     }),
@@ -563,8 +715,40 @@ export default defineExtension({
 
     recognize: defineAction({
       title: "Auto-recognize the key grid from the game screen",
-      output: report,
+      output: recognizeResultSchema,
       run: (_, { signal }) => runDetect(signal),
+    }),
+
+    tapkey: defineAction({
+      title: "Tap one key with a given calibration (manual calibration)",
+      input: tapKeyInput,
+      output: report,
+      run: async ({ cal, key }, { signal }) => {
+        const launch = await launchSky(signal);
+        const index = Math.min(14, Math.max(0, Math.round(key)));
+        await input.tap(keyPoint(cal, index), { signal });
+        return `已试弹第 ${index + 1} 键（坐标 ${keyPoint(cal, index).join(", ")}）；${launch}`;
+      },
+    }),
+
+    savecal: defineAction({
+      title: "Save a calibration confirmed by the user",
+      input: calibration,
+      output: report,
+      run: async (cal, { signal }) => {
+        const size = landscapeSize(await device.info({ signal }));
+        if (!isPlausibleCalibration(cal, size.width, size.height)) {
+          return `这组数值不合键尺寸，没保存：x0 ${cal.x0}、y0 ${cal.y0}、dx ${cal.dx}、dy ${cal.dy}`;
+        }
+        const clean: Calibration = {
+          x0: Math.round(cal.x0),
+          y0: Math.round(cal.y0),
+          dx: Math.round(cal.dx),
+          dy: Math.round(cal.dy),
+        };
+        await writeCalibration(clean);
+        return `校准已保存：x0 ${clean.x0}、y0 ${clean.y0}、dx ${clean.dx}、dy ${clean.dy}`;
+      },
     }),
   },
 });
