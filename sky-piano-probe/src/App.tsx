@@ -26,7 +26,7 @@ const strings: typeof locales.en = Object.assign(
 
 const probe = actions<typeof extension>();
 
-const VERSION = "0.3.5";
+const VERSION = "0.3.6";
 /** Her phone's logical size, read successfully by 0.2.1. */
 const FALLBACK_SCREEN = { width: 932, height: 430 };
 /** Fixed calibration for this diagnostic build (no text fields). */
