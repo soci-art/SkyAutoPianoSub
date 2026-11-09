@@ -1,4 +1,4 @@
-import { dataDirectory } from "@swipt/api/file-system";
+import { assets, dataDirectory } from "@swipt/api/file-system";
 
 import type { Calibration } from "./keys";
 
@@ -19,13 +19,24 @@ export const readCalibration = () =>
 export const writeCalibration = (calibration: Calibration) =>
   writeJson("calibration.json", calibration);
 
-/**
- * Player state shared between the page, the shortcut actions and the
- * background service. The page and the shortcuts only ever WRITE the
- * command file; the resident service polls it and is the single writer
- * of the status file. Nothing long-running is tied to the page being in
- * front — the same file-command pattern the probe's service used.
- */
+// ---------------------------------------------------------------------------
+// Player state, shared between the page, the shortcut actions and the
+// background service through files in the data directory. The page
+// and the shortcuts WRITE the command file; the resident service
+// polls it and is the single writer of the status file. The queue
+// and settings are written by actions only; the service reads them
+// when a song starts.
+// ---------------------------------------------------------------------------
+
+/** One queued song. Notes ride along as flat [timeMs, key, ...] pairs. */
+export interface QueueEntry {
+  /** Display name. */
+  name: string;
+  /** "builtin" (from the shipped library) or "mine" (imported). */
+  source: string;
+  notes: number[];
+}
+
 export type PlayerState = "idle" | "playing" | "paused";
 
 export interface PlayerCommand {
@@ -37,12 +48,19 @@ export interface PlayerCommand {
 
 export interface PlayerStatus {
   state: PlayerState;
-  /** Verification melody position while playing/paused. */
-  noteIndex: number;
+  /** Name of the song currently playing or paused ("" when idle). */
+  song: string;
+  /** 1-based position inside the queue while playing (0 when idle). */
+  queueIndex: number;
+  queueTotal: number;
+  /** Notes already played in the current song. */
+  notesPlayed: number;
+  /** Playback speed multiplier captured at the current song's start. */
+  speed: number;
   lastCmd: string;
-  /** Service heartbeat, epoch ms of the last poll loop iteration. */
+  /** Service heartbeat, epoch ms of the last status write. */
   heartbeat: number;
-  /** Shortcuts that reached the extension, with caller and time. */
+  /** Shortcut invocations and player events, newest last. */
   log: string[];
 }
 
@@ -55,3 +73,78 @@ export const readStatus = () => readJson<PlayerStatus>("status.json");
 
 export const writeStatus = (status: PlayerStatus) =>
   writeJson("status.json", status);
+
+export const readQueue = async (): Promise<QueueEntry[]> =>
+  (await readJson<QueueEntry[]>("queue.json")) ?? [];
+
+export const writeQueue = (queue: QueueEntry[]) =>
+  writeJson("queue.json", queue);
+
+export interface PlayerSettings {
+  /** Playback speed multiplier, 0.5 - 2.0. */
+  speed: number;
+}
+
+export const readSettings = async (): Promise<PlayerSettings> => {
+  const saved = await readJson<PlayerSettings>("settings.json");
+  const speed =
+    typeof saved?.speed === "number" &&
+    saved.speed >= 0.5 &&
+    saved.speed <= 2
+      ? saved.speed
+      : 1;
+  return { speed };
+};
+
+export const writeSettings = (settings: PlayerSettings) =>
+  writeJson("settings.json", settings);
+
+// ---------------------------------------------------------------------------
+// Libraries.
+// ---------------------------------------------------------------------------
+
+export interface LibraryEntry {
+  i: number;
+  n: string;
+  a: string;
+  /** Note count. */
+  c: number;
+  /** Duration of the last note, ms in sheet time. */
+  d: number;
+}
+
+let builtinIndexCache: LibraryEntry[] | null = null;
+let builtinSongsCache: number[][] | null = null;
+
+/** The shipped library index (assets/library/index.json). */
+export const readBuiltinIndex = async (): Promise<LibraryEntry[]> => {
+  if (!builtinIndexCache) {
+    builtinIndexCache = JSON.parse(
+      await assets.file("library/index.json").text(),
+    ) as LibraryEntry[];
+  }
+  return builtinIndexCache;
+};
+
+/** Flat [timeMs, key, ...] notes of one built-in song. */
+export const readBuiltinNotes = async (id: number): Promise<number[]> => {
+  if (!builtinSongsCache) {
+    builtinSongsCache = JSON.parse(
+      await assets.file("library/songs.json").text(),
+    ) as number[][];
+  }
+  return builtinSongsCache[id] ?? [];
+};
+
+/** A song the user imported, kept whole in the data directory. */
+export interface MySong {
+  id: string;
+  name: string;
+  notes: number[];
+}
+
+export const readMySongs = async (): Promise<MySong[]> =>
+  (await readJson<MySong[]>("mysongs.json")) ?? [];
+
+export const writeMySongs = (songs: MySong[]) =>
+  writeJson("mysongs.json", songs);

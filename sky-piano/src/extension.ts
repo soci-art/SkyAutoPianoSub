@@ -11,24 +11,45 @@ import {
   type Calibration,
 } from "./keys";
 import {
+  CalibrationSchema,
+  RecognizeResultSchema,
+  runDetect,
+  saveCalibration,
+} from "./recognition";
+import { landscapeSize, launchSky } from "./sky";
+import {
+  readBuiltinIndex,
+  readBuiltinNotes,
   readCalibration,
   readCommand,
+  readMySongs,
+  readQueue,
+  readSettings,
   readStatus,
   writeCalibration,
   writeCommand,
+  writeMySongs,
+  writeQueue,
+  writeSettings,
   writeStatus,
+  type LibraryEntry,
+  type MySong,
   type PlayerStatus,
+  type QueueEntry,
 } from "./storage";
 
 /**
- * Sky Piano 0.1.0 — channel verification build for the formal version.
- * The full player lands only after Grace's phone proves the five
- * channels this build exercises: the resident service plus its file
- * command round-trip, the pasteboard, the system file picker,
- * shortcut-invoked actions, and the page's text field / navigation.
+ * Sky Piano 0.2.0 - the formal version as a test build, per Grace's
+ * call to skip the staged channel checks and ship the library at
+ * once: built-in library (1,623 songs in assets), my library
+ * (clipboard / file imports, persisted), queue, resident player
+ * service (absolute-timeline playback, chords of 1-2 together and
+ * 3+ rolled at 30 ms, speed control), key recognition with the
+ * confirm-before-save gate, and dual update checks over the
+ * domestic mirrors.
  */
 
-const VERSION = "0.1.0";
+const VERSION = "0.2.0";
 const FEED_URL =
   "https://github.com/soci-art/Sky-Piano/releases/latest/download/swiplets.json";
 const FEED_MIRRORS = [
@@ -36,62 +57,246 @@ const FEED_MIRRORS = [
   "https://gh-proxy.com/" + FEED_URL,
 ];
 
-/** Verification melody: the first phrase of Twinkle Twinkle (keys 1-15). */
-const MELODY = [0, 0, 4, 4, 5, 5, 4, 2, 2, 1, 1, 0, 0];
-const NOTE_MS = 420;
-const POLL_MS = 250;
+const POLL_MS = 120;
+/** A finger stays down this long for a plain tap group. */
+const TAP_HOLD_MS = 90;
+/** Gap between rolled notes when 3+ keys share one timestamp. */
+const ROLL_MS = 30;
 
-const landscapeSize = (info: {
-  screen: { width: number; height: number };
-}) => {
-  const { width, height } = info.screen;
-  return { width: Math.max(width, height), height: Math.min(width, height) };
+// ---------------------------------------------------------------------------
+// Schemas (same hand-rolled pattern as the probe's extension).
+// ---------------------------------------------------------------------------
+
+const report: Schema<string> = {
+  "~standard": {
+    version: 1,
+    vendor: "sky-piano",
+    validate: (value) => ({ value: value as string }),
+    jsonSchema: {
+      input: () => ({ type: "string" }),
+      output: () => ({ type: "string" }),
+    },
+  },
 };
 
-const skyBundleCandidates = [
-  "com.netease.sky",
-  "com.tgc.sky.ios",
-  "com.tgc.sky",
-];
+const intSchema: Schema<number> = {
+  "~standard": {
+    version: 1,
+    vendor: "sky-piano",
+    validate: (value) => ({ value: value as number }),
+    jsonSchema: {
+      input: () => ({ type: "integer" }),
+      output: () => ({ type: "integer" }),
+    },
+  },
+};
 
-const findSkyBundleId = async (
-  signal: AbortSignal,
-): Promise<string | null> => {
+const searchInputSchema: Schema<{ query: string; limit: number }> = {
+  "~standard": {
+    version: 1,
+    vendor: "sky-piano",
+    validate: (value) => ({ value: value as { query: string; limit: number } }),
+    jsonSchema: {
+      input: () => ({
+        type: "object",
+        properties: {
+          query: { type: "string" },
+          limit: { type: "integer" },
+        },
+        required: ["query", "limit"],
+        additionalProperties: false,
+      }),
+      output: () => ({ type: "string" }),
+    },
+  },
+};
+
+const songEntryJsonSchema = {
+  type: "object",
+  properties: {
+    id: { type: "string" },
+    name: { type: "string" },
+    meta: { type: "string" },
+  },
+  required: ["id", "name", "meta"],
+  additionalProperties: false,
+};
+
+const songListJsonSchema = {
+  type: "object",
+  properties: {
+    total: { type: "number" },
+    entries: { type: "array", items: songEntryJsonSchema },
+  },
+  required: ["total", "entries"],
+  additionalProperties: false,
+};
+
+interface SongEntry {
+  id: string;
+  name: string;
+  meta: string;
+}
+
+interface SongList {
+  total: number;
+  entries: SongEntry[];
+}
+
+const songListSchema: Schema<SongList> = {
+  "~standard": {
+    version: 1,
+    vendor: "sky-piano",
+    validate: (value) => ({ value: value as SongList }),
+    jsonSchema: {
+      input: () => songListJsonSchema,
+      output: () => songListJsonSchema,
+    },
+  },
+};
+
+const queueJsonSchema = {
+  type: "object",
+  properties: {
+    entries: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: {
+          name: { type: "string" },
+          meta: { type: "string" },
+        },
+        required: ["name", "meta"],
+        additionalProperties: false,
+      },
+    },
+    state: { type: "string" },
+    song: { type: "string" },
+  },
+  required: ["entries", "song", "state"],
+  additionalProperties: false,
+};
+
+interface QueueView {
+  entries: { name: string; meta: string }[];
+  state: string;
+  song: string;
+}
+
+const queueSchema: Schema<QueueView> = {
+  "~standard": {
+    version: 1,
+    vendor: "sky-piano",
+    validate: (value) => ({ value: value as QueueView }),
+    jsonSchema: {
+      input: () => queueJsonSchema,
+      output: () => queueJsonSchema,
+    },
+  },
+};
+
+const statusJsonSchema = {
+  type: "object",
+  properties: {
+    state: { type: "string" },
+    song: { type: "string" },
+    queueIndex: { type: "number" },
+    queueTotal: { type: "number" },
+    notesPlayed: { type: "number" },
+    speed: { type: "number" },
+    feedVersion: { type: ["string", "null"] },
+    heartbeatAge: { type: ["number", "null"] },
+    calibrated: { type: "boolean" },
+    calText: { type: "string" },
+    log: { type: "array", items: { type: "string" } },
+  },
+  required: [
+    "state",
+    "song",
+    "queueIndex",
+    "queueTotal",
+    "notesPlayed",
+    "speed",
+    "feedVersion",
+    "heartbeatAge",
+    "calibrated",
+    "calText",
+    "log",
+  ],
+  additionalProperties: false,
+};
+
+interface StatusView {
+  state: string;
+  song: string;
+  queueIndex: number;
+  queueTotal: number;
+  notesPlayed: number;
+  speed: number;
+  feedVersion: string | null;
+  heartbeatAge: number | null;
+  calibrated: boolean;
+  calText: string;
+  log: string[];
+}
+
+const statusViewSchema: Schema<StatusView> = {
+  "~standard": {
+    version: 1,
+    vendor: "sky-piano",
+    validate: (value) => ({ value: value as StatusView }),
+    jsonSchema: {
+      input: () => statusJsonSchema,
+      output: () => statusJsonSchema,
+    },
+  },
+};
+
+// ---------------------------------------------------------------------------
+// Small shared helpers.
+// ---------------------------------------------------------------------------
+
+const stamp = () => {
+  const now = new Date();
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
+};
+
+const freshStatus = (): PlayerStatus => ({
+  state: "idle",
+  song: "",
+  queueIndex: 0,
+  queueTotal: 0,
+  notesPlayed: 0,
+  speed: 1,
+  lastCmd: "",
+  heartbeat: Date.now(),
+  log: [],
+});
+
+/** Append one line to the shared log inside the status file. */
+const appendLog = async (line: string) => {
+  const status = (await readStatus()) ?? freshStatus();
+  status.log = [...status.log.slice(-7), line];
   try {
-    const apps = await device.installedApplications({ signal });
-    const bundleIds = new Set(apps.map((app) => app.bundleId));
-    for (const candidate of skyBundleCandidates) {
-      if (bundleIds.has(candidate)) {
-        return candidate;
-      }
-    }
-    const byName = apps.find(
-      (app) =>
-        app.bundleId.includes("sky") &&
-        !app.bundleId.includes("skype") &&
-        !app.bundleId.includes("skydrive"),
-    );
-    if (byName) {
-      return byName.bundleId;
-    }
-    const named = apps.find((app) => app.name.includes("Sky"));
-    return named ? named.bundleId : null;
+    await writeStatus(status);
   } catch {
-    return null;
+    // Logging must never break the caller.
   }
 };
 
-const launchSky = async (signal: AbortSignal): Promise<void> => {
-  const bundleId = await findSkyBundleId(signal);
-  if (!bundleId) {
-    return;
-  }
-  try {
-    await device.launchApplication(bundleId, { signal });
-    await sleep(800, { signal });
-  } catch {
-    // The melody still plays; being in the game is Grace's side of the test.
-  }
+const sendCommand = async (
+  cmd: "play" | "pause" | "resume" | "next" | "stop",
+) => {
+  const previous = await readCommand();
+  const seq = (previous?.seq ?? 0) + 1;
+  await writeCommand({ seq, cmd, at: Date.now() });
+  return seq;
+};
+
+const fmtDuration = (ms: number): string => {
+  const total = Math.max(0, Math.round(ms / 1000));
+  return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, "0")}`;
 };
 
 const loadCalibration = async (
@@ -110,75 +315,137 @@ const loadCalibration = async (
 };
 
 // ---------------------------------------------------------------------------
-// Schemas (same hand-rolled pattern as the probe's extension).
+// Sheet parsing (Sky Studio JSON, UTF-8 or UTF-16LE, plain only).
 // ---------------------------------------------------------------------------
 
-const report: Schema<string> = {
-  "~standard": {
-    version: 1,
-    vendor: "sky-piano",
-    validate: (value) => ({ value: value as string }),
-    jsonSchema: {
-      input: () => ({ type: "string" }),
-      output: () => ({ type: "string" }),
-    },
-  },
-};
-
-const statusJsonSchema = {
-  type: "object",
-  properties: {
-    state: { type: "string" },
-    noteIndex: { type: "number" },
-    feedVersion: { type: ["string", "null"] },
-    heartbeatAge: { type: ["number", "null"] },
-    log: { type: "array", items: { type: "string" } },
-  },
-  required: ["state", "noteIndex", "feedVersion", "heartbeatAge", "log"],
-  additionalProperties: false,
-};
-
-interface StatusView {
-  state: string;
-  noteIndex: number;
-  feedVersion: string | null;
-  heartbeatAge: number | null;
-  log: string[];
+interface ParsedSong {
+  name: string;
+  /** Flat [timeMs, key, ...] pairs sorted by time. */
+  notes: number[];
 }
 
-const statusView: Schema<StatusView> = {
-  "~standard": {
-    version: 1,
-    vendor: "sky-piano",
-    validate: (value) => ({ value: value as StatusView }),
-    jsonSchema: {
-      input: () => statusJsonSchema,
-      output: () => statusJsonSchema,
-    },
-  },
+const parseSheetText = (text: string): ParsedSong[] | string => {
+  let data: unknown;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    return "内容不是能解析的 JSON";
+  }
+  const sheets = Array.isArray(data) ? data : [data];
+  const out: ParsedSong[] = [];
+  for (const raw of sheets) {
+    const sheet = raw as {
+      name?: string;
+      isEncrypted?: boolean;
+      songNotes?: { time?: number; key?: string }[];
+    };
+    if (sheet?.isEncrypted) {
+      return "这是加密谱（isEncrypted），只收未加密的 Sky Studio JSON，请导出时不要加密";
+    }
+    if (!Array.isArray(sheet?.songNotes) || sheet.songNotes.length === 0) {
+      return "JSON 里没有 songNotes，不是 Sky Studio 的乐谱";
+    }
+    const flat: [number, number][] = [];
+    for (const note of sheet.songNotes) {
+      const match = /^([12])Key(\d{1,2})$/.exec(String(note?.key ?? ""));
+      const time = Number(note?.time);
+      if (!match || !Number.isFinite(time) || time < 0) {
+        return `有一条音符看不懂（key=${String(note?.key)}），整份谱没收`;
+      }
+      const key = parseInt(match[2], 10);
+      if (key > 14) {
+        return `有一条音符超出 15 键（key=${String(note?.key)}），整份谱没收`;
+      }
+      flat.push([time, key]);
+    }
+    flat.sort((a, b) => a[0] - b[0]);
+    const packed: number[] = [];
+    for (const [t, k] of flat) {
+      packed.push(t, k);
+    }
+    out.push({ name: String(sheet?.name ?? "（无名）"), notes: packed });
+  }
+  return out;
+};
+
+const decodeSheetBytes = (bytes: Uint8Array): string => {
+  const utf8 = new TextDecoder("utf-8").decode(bytes);
+  try {
+    JSON.parse(utf8);
+    return utf8;
+  } catch {
+    return new TextDecoder("utf-16le").decode(bytes);
+  }
+};
+
+/** Persist freshly imported songs into my library; returns a summary. */
+const importSongs = async (parsed: ParsedSong[]): Promise<string> => {
+  const mine = await readMySongs();
+  const added: string[] = [];
+  for (const song of parsed) {
+    const existing = mine.findIndex((s) => s.name === song.name);
+    const entry: MySong = {
+      id: `m${Date.now()}-${Math.floor(Math.random() * 1e6)}`,
+      name: song.name,
+      notes: song.notes,
+    };
+    if (existing >= 0) {
+      entry.id = mine[existing].id;
+      mine[existing] = entry;
+    } else {
+      mine.push(entry);
+    }
+    added.push(`《${song.name}》${song.notes.length / 2} 音`);
+  }
+  await writeMySongs(mine);
+  return added.join("、");
 };
 
 // ---------------------------------------------------------------------------
-// The resident service: polls the command file, plays the melody on an
-// absolute timeline, and folds pause / next / stop commands into the
-// schedule as they arrive.
+// The resident player service.
 // ---------------------------------------------------------------------------
 
-const freshStatus = (): PlayerStatus => ({
-  state: "idle",
-  noteIndex: 0,
-  lastCmd: "",
-  heartbeat: Date.now(),
-  log: [],
-});
+interface Group {
+  /** Sheet time of this chord, ms. */
+  t: number;
+  keys: number[];
+}
+
+const groupNotes = (flat: number[]): Group[] => {
+  const groups: Group[] = [];
+  for (let i = 0; i + 1 < flat.length; i += 2) {
+    const t = flat[i];
+    const k = flat[i + 1];
+    const last = groups[groups.length - 1];
+    if (last && last.t === t) {
+      if (!last.keys.includes(k)) {
+        last.keys.push(k);
+      }
+    } else {
+      groups.push({ t, keys: [k] });
+    }
+  }
+  for (const group of groups) {
+    group.keys.sort((a, b) => a - b);
+  }
+  return groups;
+};
 
 const runService = async (signal: AbortSignal): Promise<void> => {
   let status: PlayerStatus = (await readStatus()) ?? freshStatus();
   status.state = "idle";
-  status.noteIndex = 0;
+  status.song = "";
+  status.queueIndex = 0;
+  status.notesPlayed = 0;
   let lastSeq = (await readCommand())?.seq ?? 0;
+
   let cal: Calibration | null = null;
-  let nextNoteAt = 0;
+  let queue: QueueEntry[] = [];
+  let queuePos = 0;
+  let groups: Group[] = [];
+  let groupIdx = 0;
+  let songStartAt = 0;
+  let pausedSongPosMs = 0;
 
   const persist = async () => {
     status.heartbeat = Date.now();
@@ -190,6 +457,63 @@ const runService = async (signal: AbortSignal): Promise<void> => {
   };
   await persist();
 
+  const startSong = async (index: number): Promise<boolean> => {
+    const entry = queue[index];
+    if (!entry) {
+      return false;
+    }
+    const settings = await readSettings();
+    status.speed = settings.speed;
+    groups = groupNotes(entry.notes);
+    groupIdx = 0;
+    status.song = entry.name;
+    status.queueIndex = index + 1;
+    status.queueTotal = queue.length;
+    status.notesPlayed = 0;
+    songStartAt = Date.now() + 400;
+    status.state = "playing";
+    return true;
+  };
+
+  const finishToIdle = async () => {
+    status.state = "idle";
+    status.song = "";
+    status.queueIndex = 0;
+    status.notesPlayed = 0;
+    await persist();
+  };
+
+  const fireGroup = async (group: Group) => {
+    const activeCal = cal;
+    if (!activeCal) {
+      return;
+    }
+    const keys = group.keys;
+    if (keys.length === 1) {
+      await input.tap(keyPoint(activeCal, keys[0]), { signal });
+      return;
+    }
+    if (keys.length === 2) {
+      await input.touch(
+        keys.map((key) => {
+          const [x, y] = keyPoint(activeCal, key);
+          return [
+            [x, y, 0],
+            [x, y, TAP_HOLD_MS],
+          ] as const;
+        }),
+        { signal },
+      );
+      return;
+    }
+    for (let i = 0; i < keys.length; i++) {
+      if (i > 0) {
+        await sleep(ROLL_MS, { signal }).catch(() => undefined);
+      }
+      await input.tap(keyPoint(activeCal, keys[i]), { signal });
+    }
+  };
+
   while (!signal.aborted) {
     try {
       const command = await readCommand();
@@ -197,41 +521,78 @@ const runService = async (signal: AbortSignal): Promise<void> => {
         lastSeq = command.seq;
         status.lastCmd = `${command.cmd}#${command.seq}`;
         if (command.cmd === "play" && status.state === "idle") {
-          const size = landscapeSize(await device.info({ signal }));
-          cal = await loadCalibration(size.width, size.height);
-          await launchSky(signal);
-          status.state = "playing";
-          status.noteIndex = 0;
-          nextNoteAt = Date.now() + 300;
+          queue = await readQueue();
+          queuePos = 0;
+          if (queue.length === 0) {
+            await appendLog(`${stamp()} 开始播放：队列是空的`);
+          } else {
+            const size = landscapeSize(await device.info({ signal }));
+            cal = await loadCalibration(size.width, size.height);
+            await launchSky(signal);
+            if (await startSong(0)) {
+              await appendLog(
+                `${stamp()} 开始播放：《${status.song}》（第 1/${queue.length} 首，${status.speed}×）`,
+              );
+            }
+          }
         } else if (command.cmd === "pause" && status.state === "playing") {
+          pausedSongPosMs =
+            groupIdx < groups.length
+              ? groups[groupIdx].t
+              : groups.length > 0
+                ? groups[groups.length - 1].t
+                : 0;
           status.state = "paused";
         } else if (command.cmd === "resume" && status.state === "paused") {
+          songStartAt = Date.now() + 300 - pausedSongPosMs / status.speed;
           status.state = "playing";
-          nextNoteAt = Date.now() + 300;
         } else if (command.cmd === "next") {
-          status.noteIndex = 0;
-          if (status.state === "paused") {
-            status.state = "playing";
-          }
-          if (status.state === "playing") {
-            nextNoteAt = Date.now() + 300;
+          if (status.state === "playing" || status.state === "paused") {
+            if (queuePos + 1 < queue.length) {
+              queuePos += 1;
+              await startSong(queuePos);
+              await appendLog(
+                `${stamp()} 下一首：《${status.song}》（第 ${queuePos + 1}/${queue.length} 首）`,
+              );
+            } else {
+              await appendLog(`${stamp()} 已是队列最后一首`);
+              await finishToIdle();
+            }
           }
         } else if (command.cmd === "stop") {
-          status.state = "idle";
-          status.noteIndex = 0;
+          if (status.state !== "idle") {
+            await appendLog(`${stamp()} 已停止《${status.song}》`);
+          }
+          await finishToIdle();
         }
         await persist();
       }
 
-      if (status.state === "playing" && cal && Date.now() >= nextNoteAt) {
-        const key = MELODY[status.noteIndex % MELODY.length];
-        await input.tap(keyPoint(cal, key), { signal });
-        status.noteIndex += 1;
-        nextNoteAt += NOTE_MS;
-        if (Date.now() - nextNoteAt > NOTE_MS) {
-          nextNoteAt = Date.now() + NOTE_MS;
+      if (status.state === "playing" && cal) {
+        const due =
+          groupIdx < groups.length
+            ? songStartAt + groups[groupIdx].t / status.speed
+            : Infinity;
+        if (Date.now() >= due) {
+          const group = groups[groupIdx];
+          groupIdx += 1;
+          status.notesPlayed += group.keys.length;
+          await fireGroup(group);
+          await persist();
+        } else if (groupIdx >= groups.length && groups.length > 0) {
+          // Song finished: advance the queue or go idle.
+          if (queuePos + 1 < queue.length) {
+            queuePos += 1;
+            await startSong(queuePos);
+            await appendLog(
+              `${stamp()} 自动下一首：《${status.song}》（第 ${queuePos + 1}/${queue.length} 首）`,
+            );
+          } else {
+            await appendLog(`${stamp()} 队列播放完毕`);
+            await finishToIdle();
+          }
+          await persist();
         }
-        await persist();
       }
     } catch {
       // Transient device/file errors must not kill the loop either.
@@ -244,30 +605,12 @@ const runService = async (signal: AbortSignal): Promise<void> => {
 };
 
 // ---------------------------------------------------------------------------
-// Shared action helpers.
+// Update checks: direct GitHub first, then the domestic mirrors.
 // ---------------------------------------------------------------------------
 
-/** Read-modify-append the shared log inside the status file. */
-const appendLog = async (line: string) => {
-  const status = (await readStatus()) ?? freshStatus();
-  status.log = [...status.log.slice(-7), line];
-  await writeStatus(status);
-};
-
-const stamp = () => {
-  const now = new Date();
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return `${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
-};
-
-const sendCommand = async (cmd: "play" | "pause" | "resume" | "next" | "stop") => {
-  const previous = await readCommand();
-  const seq = (previous?.seq ?? 0) + 1;
-  await writeCommand({ seq, cmd, at: Date.now() });
-  return seq;
-};
-
-const remoteFeedVersion = async (signal: AbortSignal): Promise<string | null> => {
+const remoteFeedVersion = async (
+  signal: AbortSignal,
+): Promise<string | null> => {
   const http = new Client();
   for (const url of [FEED_URL, ...FEED_MIRRORS]) {
     try {
@@ -283,7 +626,7 @@ const remoteFeedVersion = async (signal: AbortSignal): Promise<string | null> =>
         return entry.version;
       }
     } catch {
-      // Try the next source (direct, then the domestic mirrors).
+      // Try the next source.
     }
   }
   return null;
@@ -321,6 +664,19 @@ const control = (
     },
   });
 
+const queueViewOf = async (): Promise<QueueView> => {
+  const queue = await readQueue();
+  const status = await readStatus();
+  return {
+    entries: queue.map((entry) => ({
+      name: entry.name,
+      meta: `${entry.notes.length / 2} 音`,
+    })),
+    state: status?.state ?? "idle",
+    song: status?.song ?? "",
+  };
+};
+
 export default defineExtension({
   run: async ({ signal }) => {
     await runService(signal);
@@ -334,16 +690,29 @@ export default defineExtension({
     }),
 
     status: defineAction({
-      title: "Player status and latest remote version",
-      output: statusView,
+      title: "Player status, calibration and latest remote version",
+      output: statusViewSchema,
       run: async (_, { signal }) => {
         const current = await readStatus();
+        const settings = await readSettings();
         const feedVersion = await remoteFeedVersion(signal);
+        const size = landscapeSize(await device.info({ signal }));
+        const saved = await readCalibration();
+        const calibrated =
+          saved !== null && isPlausibleCalibration(saved, size.width, size.height);
         return {
           state: current?.state ?? "idle",
-          noteIndex: current?.noteIndex ?? 0,
+          song: current?.song ?? "",
+          queueIndex: current?.queueIndex ?? 0,
+          queueTotal: current?.queueTotal ?? 0,
+          notesPlayed: current?.notesPlayed ?? 0,
+          speed: settings.speed,
           feedVersion,
           heartbeatAge: current ? Date.now() - current.heartbeat : null,
+          calibrated,
+          calText: calibrated
+            ? `${saved.x0}/${saved.y0}/${saved.dx}/${saved.dy}`
+            : "未识别（用默认位置）",
           log: current?.log ?? [],
         };
       },
@@ -363,7 +732,160 @@ export default defineExtension({
       },
     }),
 
-    play: control("play", "Play the verification melody", false),
+    checklibupdate: defineAction({
+      title: "Check whether the built-in library has an update",
+      output: report,
+      run: async (_, { signal }) => {
+        const remote = await remoteFeedVersion(signal);
+        if (!remote) {
+          return "检测曲库更新失败：直连和国内镜像都没拉到订阅（检查网络后重试）";
+        }
+        const index = await readBuiltinIndex().catch(() => [] as LibraryEntry[]);
+        return newerThan(remote, VERSION)
+          ? `曲库有更新，随新版 ${remote} 一起（当前内置 ${index.length} 首），去 Swipt 的仓库更新`
+          : `曲库已是最新（内置 ${index.length} 首）`;
+      },
+    }),
+
+    recognize: defineAction({
+      title: "Auto-recognize the key grid from the game screen",
+      output: RecognizeResultSchema,
+      run: (_, { signal }) => runDetect(signal),
+    }),
+
+    savecal: defineAction({
+      title: "Save a calibration confirmed by the user",
+      input: CalibrationSchema,
+      output: report,
+      run: (cal, { signal }) => saveCalibration(cal, signal),
+    }),
+
+    searchbuiltin: defineAction({
+      title: "Search the built-in library",
+      input: searchInputSchema,
+      output: songListSchema,
+      run: async ({ query, limit }) => {
+        const index = await readBuiltinIndex();
+        const q = query.trim().toLowerCase();
+        const hits = q
+          ? index.filter(
+              (entry) =>
+                entry.n.toLowerCase().includes(q) ||
+                entry.a.toLowerCase().includes(q),
+            )
+          : index;
+        return {
+          total: hits.length,
+          entries: hits.slice(0, Math.max(1, limit)).map((entry) => ({
+            id: `b${entry.i}`,
+            name: entry.n,
+            meta: `${entry.c} 音 · ${fmtDuration(entry.d)}`,
+          })),
+        };
+      },
+    }),
+
+    listmine: defineAction({
+      title: "List my imported songs",
+      input: searchInputSchema,
+      output: songListSchema,
+      run: async ({ query, limit }) => {
+        const mine = await readMySongs();
+        const q = query.trim().toLowerCase();
+        const hits = q
+          ? mine.filter((song) => song.name.toLowerCase().includes(q))
+          : mine;
+        return {
+          total: hits.length,
+          entries: hits.slice(0, Math.max(1, limit)).map((song) => {
+            const last = song.notes[song.notes.length - 2] ?? 0;
+            return {
+              id: song.id,
+              name: song.name,
+              meta: `${song.notes.length / 2} 音 · ${fmtDuration(last)}`,
+            };
+          }),
+        };
+      },
+    }),
+
+    queueadd: defineAction({
+      title: "Add a song to the play queue",
+      input: report,
+      output: report,
+      run: async (id) => {
+        const queue = await readQueue();
+        if (id.startsWith("b")) {
+          const index = await readBuiltinIndex();
+          const entry = index.find((e) => e.i === parseInt(id.slice(1), 10));
+          if (!entry) {
+            return "内置曲库里没找到这首";
+          }
+          const notes = await readBuiltinNotes(entry.i);
+          if (notes.length === 0) {
+            return `《${entry.n}》的谱面读不出来，没加进队列`;
+          }
+          queue.push({ name: entry.n, source: "builtin", notes });
+          await writeQueue(queue);
+          return `已加入队列：《${entry.n}》（队列共 ${queue.length} 首）`;
+        }
+        const mine = await readMySongs();
+        const song = mine.find((s) => s.id === id);
+        if (!song) {
+          return "我的曲库里没找到这首";
+        }
+        queue.push({ name: song.name, source: "mine", notes: song.notes });
+        await writeQueue(queue);
+        return `已加入队列：《${song.name}》（队列共 ${queue.length} 首）`;
+      },
+    }),
+
+    queueview: defineAction({
+      title: "Show the play queue",
+      output: queueSchema,
+      run: async () => queueViewOf(),
+    }),
+
+    queueremove: defineAction({
+      title: "Remove one song from the play queue",
+      input: intSchema,
+      output: queueSchema,
+      run: async (index) => {
+        const queue = await readQueue();
+        if (index >= 0 && index < queue.length) {
+          queue.splice(index, 1);
+          await writeQueue(queue);
+        }
+        return queueViewOf();
+      },
+    }),
+
+    queueclear: defineAction({
+      title: "Clear the play queue",
+      output: queueSchema,
+      run: async () => {
+        await writeQueue([]);
+        return queueViewOf();
+      },
+    }),
+
+    setspeed: defineAction({
+      title: "Set the playback speed multiplier",
+      input: report,
+      output: report,
+      run: async (text) => {
+        const value = parseFloat(text);
+        if (!Number.isFinite(value)) {
+          const settings = await readSettings();
+          return `当前速度 ${settings.speed}×`;
+        }
+        const clamped = Math.min(2, Math.max(0.5, Math.round(value * 20) / 20));
+        await writeSettings({ speed: clamped });
+        return `速度已设为 ${clamped}×（下一首开始生效，正在播的这首不变）`;
+      },
+    }),
+
+    play: control("play", "Start playing the queue", false),
 
     pauseresume: defineAction({
       title: "Pause or resume playback",
@@ -378,82 +900,77 @@ export default defineExtension({
       },
     }),
 
-    next: control("next", "Restart the current song", true),
+    next: control("next", "Skip to the next song in the queue", true),
     stop: control("stop", "Stop playback", true),
 
     clipboard: defineAction({
-      title: "Read the pasteboard and parse it as a sheet",
+      title: "Import a sheet from the pasteboard into my library",
       output: report,
       run: async (_, { signal }) => {
         const text = await device.pasteboard({ signal });
         if (!text) {
           return "剪贴板是空的——先在 Sky Studio 里复制一份 JSON 谱再回来点。";
         }
-        const parse = (raw: string): unknown => {
-          try {
-            return JSON.parse(raw);
-          } catch {
-            return null;
-          }
-        };
-        const data =
-          parse(text) ??
-          parse(new TextDecoder("utf-16le").decode(new TextEncoder().encode(text)));
-        if (!data) {
-          return `剪贴板读到了（${text.length} 个字），但不是能解析的 JSON。`;
+        let raw = text;
+        let parsed = parseSheetText(raw);
+        if (typeof parsed === "string") {
+          raw = new TextDecoder("utf-16le").decode(
+            new TextEncoder().encode(text),
+          );
+          parsed = parseSheetText(raw);
         }
-        const songs = Array.isArray(data) ? data : [data];
-        const first = songs[0] as
-          | { name?: string; isEncrypted?: boolean; songNotes?: unknown[] }
-          | undefined;
-        if (first?.isEncrypted) {
-          return "剪贴板里的谱是加密谱（isEncrypted），正式版不收加密谱，请在 Sky Studio 导出时不要加密。";
+        if (typeof parsed === "string") {
+          return `剪贴板读到了（${text.length} 个字），但没收下：${parsed}。`;
         }
-        const notes = Array.isArray(first?.songNotes) ? first.songNotes.length : 0;
-        return `剪贴板读谱成功：《${first?.name ?? "（无名）"}》，${notes} 个音——剪贴板通道通了。`;
+        const summary = await importSongs(parsed);
+        return `已导入我的曲库：${summary}。`;
       },
     }),
 
     pickfile: defineAction({
-      title: "Pick a sheet file with the system picker",
+      title: "Import a sheet file into my library",
       output: report,
       run: async () => {
         try {
-          const file = await requestValue("file", "选择一份 Sky Studio 的 JSON 乐谱");
-          const text = new TextDecoder("utf-8").decode(file.bytes);
-          let parsed: unknown = null;
-          try {
-            parsed = JSON.parse(text);
-          } catch {
-            try {
-              parsed = JSON.parse(new TextDecoder("utf-16le").decode(file.bytes));
-            } catch {
-              parsed = null;
-            }
+          const file = await requestValue(
+            "file",
+            "选择一份 Sky Studio 的 JSON 乐谱",
+          );
+          const parsed = parseSheetText(decodeSheetBytes(file.bytes));
+          if (typeof parsed === "string") {
+            return `选中了「${file.name}」，但没收下：${parsed}。`;
           }
-          if (!parsed) {
-            return `文件选择器通了，选中了「${file.name}」（${file.bytes.length} 字节），但内容不是能解析的 JSON。`;
-          }
-          const songs = Array.isArray(parsed) ? parsed : [parsed];
-          const first = songs[0] as
-            | { name?: string; songNotes?: unknown[] }
-            | undefined;
-          const notes = Array.isArray(first?.songNotes) ? first.songNotes.length : 0;
-          return `文件导入成功：「${file.name}」→《${first?.name ?? "（无名）"}》，${notes} 个音——文件选择器通道通了。`;
+          const summary = await importSongs(parsed);
+          return `已从「${file.name}」导入我的曲库：${summary}。`;
         } catch (error) {
           if (error instanceof Error && error.name === "AbortError") {
-            return "文件选择被取消了（选择器本身是通的）。";
+            return "文件选择被取消了。";
           }
           throw error;
         }
       },
     }),
 
-    checkfield: defineAction({
-      title: "Echo the search field text back",
+    deletemine: defineAction({
+      title: "Delete one song from my library",
       input: report,
-      output: report,
-      run: async (text) => `输入框回读成功，你写的是：「${text}」`,
+      output: songListSchema,
+      run: async (id) => {
+        const mine = await readMySongs();
+        const kept = mine.filter((song) => song.id !== id);
+        await writeMySongs(kept);
+        return {
+          total: kept.length,
+          entries: kept.slice(0, 30).map((song) => {
+            const last = song.notes[song.notes.length - 2] ?? 0;
+            return {
+              id: song.id,
+              name: song.name,
+              meta: `${song.notes.length / 2} 音 · ${fmtDuration(last)}`,
+            };
+          }),
+        };
+      },
     }),
   },
 });

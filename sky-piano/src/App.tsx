@@ -18,6 +18,7 @@ import { actions, exit, useService } from "@swipt/api/swiplet";
 
 import locales from "../locales.json";
 import type extension from "./extension";
+import type { Calibration } from "./keys";
 
 const table: Record<string, Partial<typeof locales.en>> = locales;
 const strings: typeof locales.en = Object.assign(
@@ -30,29 +31,45 @@ const strings: typeof locales.en = Object.assign(
 
 const piano = actions<typeof extension>();
 
-const VERSION = "0.1.0";
+const VERSION = "0.2.0";
+const LIST_LIMIT = 30;
+
+interface SongEntry {
+  id: string;
+  name: string;
+  meta: string;
+}
+
+interface QueueRow {
+  name: string;
+  meta: string;
+}
 
 const stateText = (state: string) =>
-  state === "playing"
-    ? "播放中"
-    : state === "paused"
-      ? "已暂停"
-      : "待机";
+  state === "playing" ? "播放中" : state === "paused" ? "已暂停" : "待机";
 
 export default function App() {
-  // 0.1.0 channel-verification page for the formal version. The layout
-  // already follows the approved design (tutorial entry on top, status,
-  // import, built-in library, my library, queue, speed, AssistiveTouch),
-  // but the risky components are rationed: exactly ONE Toggle (the
-  // service switch, same as the official ad-skipper), ONE TextField
-  // (the library search - the input-survival check), and ONE
-  // NavigationLink into the tutorial page. Everything else is the
-  // proven Host / NavigationStack / List / Section / Text / Button set.
+  // Formal version 0.2.0 (test build). The page deliberately stays
+  // inside the component set already proven on Grace's phone by the
+  // official swiplets and the probe: Host, NavigationStack, List,
+  // Section, Text, Button, Toggle, NavigationLink/Destination and
+  // TextField - nothing else. Lists are capped server-side because
+  // this List renders every row it is given.
   const service = useService<typeof extension>();
   const [lines, setLines] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   const [feedVersion, setFeedVersion] = useState<string | null>(null);
-  const search = useNativeState("");
+  const [calText, setCalText] = useState("");
+  const [pendingFit, setPendingFit] = useState<Calibration | null>(null);
+  const [playerLine, setPlayerLine] = useState("");
+  const [speed, setSpeedState] = useState(1);
+  const [builtin, setBuiltin] = useState<SongEntry[]>([]);
+  const [builtinTotal, setBuiltinTotal] = useState(0);
+  const [mine, setMine] = useState<SongEntry[]>([]);
+  const [mineTotal, setMineTotal] = useState(0);
+  const [queue, setQueue] = useState<QueueRow[]>([]);
+  const builtinSearch = useNativeState("");
+  const mySearch = useNativeState("");
   const timer = useRef<ReturnType<typeof setInterval> | null>(null);
 
   const note = (line: string) => setLines((old) => [...old.slice(-11), line]);
@@ -68,7 +85,42 @@ export default function App() {
       .finally(() => setBusy(false));
   };
 
-  const refresh = () => {
+  const loadBuiltin = (query: string) => {
+    piano
+      .searchbuiltin({ query, limit: LIST_LIMIT })
+      .then((list) => {
+        if (list) {
+          setBuiltin(list.entries);
+          setBuiltinTotal(list.total);
+        }
+      })
+      .catch(() => undefined);
+  };
+
+  const loadMine = (query: string) => {
+    piano
+      .listmine({ query, limit: LIST_LIMIT })
+      .then((list) => {
+        if (list) {
+          setMine(list.entries);
+          setMineTotal(list.total);
+        }
+      })
+      .catch(() => undefined);
+  };
+
+  const loadQueue = () => {
+    piano
+      .queueview()
+      .then((view) => {
+        if (view) {
+          setQueue(view.entries);
+        }
+      })
+      .catch(() => undefined);
+  };
+
+  const refreshStatus = (announce: boolean) => {
     piano
       .status()
       .then((view) => {
@@ -76,37 +128,57 @@ export default function App() {
           return;
         }
         setFeedVersion(view.feedVersion);
+        setCalText(view.calText);
+        setSpeedState(view.speed);
+        const playing =
+          view.state === "playing" || view.state === "paused"
+            ? `《${view.song}》（第 ${view.queueIndex}/${view.queueTotal} 首，已弹 ${view.notesPlayed} 音）`
+            : "没有在播的歌";
         const age =
           view.heartbeatAge === null
-            ? "无心跳"
-            : `心跳 ${Math.round(view.heartbeatAge / 1000)} 秒前`;
-        note(
-          `状态：${stateText(view.state)}，已弹 ${view.noteIndex} 个音，${age}`,
-        );
-        for (const entry of view.log) {
-          note(`记录：${entry}`);
+            ? "服务无心跳"
+            : `服务心跳 ${Math.round(view.heartbeatAge / 1000)} 秒前`;
+        setPlayerLine(`${stateText(view.state)} · ${playing} · ${age}`);
+        if (announce) {
+          note(`状态：${stateText(view.state)}，${playing}，${age}`);
+          for (const entry of view.log) {
+            note(`记录：${entry}`);
+          }
         }
       })
       .catch(() => undefined);
   };
 
   useEffect(() => {
-    timer.current = setInterval(() => {
-      piano
-        .status()
-        .then((view) => {
-          if (view) {
-            setFeedVersion(view.feedVersion);
-          }
-        })
-        .catch(() => undefined);
-    }, 15000);
+    refreshStatus(false);
+    loadBuiltin("");
+    loadMine("");
+    loadQueue();
+    timer.current = setInterval(() => refreshStatus(false), 15000);
     return () => {
       if (timer.current) {
         clearInterval(timer.current);
       }
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  const setSpeed = (value: number) => {
+    if (busy) {
+      return;
+    }
+    setBusy(true);
+    piano
+      .setspeed(value.toFixed(2))
+      .then((message) => {
+        if (message) {
+          note(message);
+        }
+        refreshStatus(false);
+      })
+      .catch((error: Error) => note(`变速失败：${String(error)}`))
+      .finally(() => setBusy(false));
+  };
 
   return (
     <Host style={{ flex: 1 }}>
@@ -134,6 +206,43 @@ export default function App() {
                     ? "已开启"
                     : "未开启（先打开上面的开关）"}
             </Text>
+            <Text>{playerLine || "状态读取中…"}</Text>
+            <Text>键格校准：{calText || "读取中…"}</Text>
+            <Button
+              label={strings.detect}
+              onPress={() =>
+                step("识别", async () => {
+                  const result = await piano.recognize();
+                  if (!result) {
+                    return "识别没有返回结果";
+                  }
+                  setPendingFit(result.fit);
+                  return result.text;
+                })
+              }
+            />
+            {pendingFit ? (
+              <Button
+                label={`保存识别到的坐标（${pendingFit.x0}/${pendingFit.y0}/${pendingFit.dx}/${pendingFit.dy}）`}
+                onPress={() =>
+                  step("保存校准", async () => {
+                    const message = await piano.savecal(pendingFit);
+                    setPendingFit(null);
+                    refreshStatus(false);
+                    return message ?? "已保存";
+                  })
+                }
+              />
+            ) : null}
+            {pendingFit ? (
+              <Button
+                label="丢弃这次识别"
+                onPress={() => {
+                  setPendingFit(null);
+                  note("已丢弃这次识别结果，坐标没改。");
+                }}
+              />
+            ) : null}
             <Text>
               {strings.currentVersion}：{VERSION}
               {feedVersion
@@ -142,26 +251,122 @@ export default function App() {
                   : `（仓库有 ${feedVersion}，去 Swipt 的仓库更新）`
                 : ""}
             </Text>
-            <Button label="刷新状态" onPress={refresh} />
+            <Button label="刷新状态" onPress={() => refreshStatus(true)} />
             <Button
               label={strings.update}
               onPress={() => step("检测更新", () => piano.checkupdate())}
-            />
-            <Button
-              label="自检：普通调用"
-              onPress={() =>
-                step("自检", async () => {
-                  const pong = await piano.ping();
-                  return pong ? "普通调用：通" : "普通调用：空结果";
-                })
-              }
             />
             {lines.map((line, index) => (
               <Text key={index}>{line}</Text>
             ))}
           </Section>
 
-          <Section title="播放验证（内置小星星片段）">
+          <Section title={strings.importTitle}>
+            <Button
+              label={strings.clipboard}
+              onPress={() =>
+                step("剪贴板导入", async () => {
+                  const message = await piano.clipboard();
+                  loadMine(mySearch.value);
+                  return message ?? "";
+                })
+              }
+            />
+            <Button
+              label={strings.file}
+              onPress={() =>
+                step("文件导入", async () => {
+                  const message = await piano.pickfile();
+                  loadMine(mySearch.value);
+                  return message ?? "";
+                })
+              }
+            />
+          </Section>
+
+          <Section title={`${strings.builtin} · ${builtinTotal || 1623} 首`}>
+            <TextField
+              placeholder="搜索内置歌曲（歌名或作者）"
+              text={builtinSearch}
+            />
+            <Button
+              label="搜索"
+              onPress={() => loadBuiltin(builtinSearch.value)}
+            />
+            <Text>{strings.builtinHint}</Text>
+            {builtin.map((song) => (
+              <Button
+                key={song.id}
+                label={`《${song.name}》 ${song.meta}`}
+                onPress={() =>
+                  step("加入队列", async () => {
+                    const message = await piano.queueadd(song.id);
+                    loadQueue();
+                    return message ?? "";
+                  })
+                }
+              />
+            ))}
+            <Button
+              label={strings.builtinCheck}
+              onPress={() => step("检测曲库更新", () => piano.checklibupdate())}
+            />
+          </Section>
+
+          <Section title={`${strings.library} · ${mineTotal} 首`}>
+            <TextField placeholder="搜索我的歌曲" text={mySearch} />
+            <Button label="搜索" onPress={() => loadMine(mySearch.value)} />
+            {mine.length === 0 ? <Text>{strings.libraryEmpty}</Text> : null}
+            {mine.map((song) => (
+              <Button
+                key={song.id}
+                label={`《${song.name}》 ${song.meta}（点＝加入队列）`}
+                onPress={() =>
+                  step("加入队列", async () => {
+                    const message = await piano.queueadd(song.id);
+                    loadQueue();
+                    return message ?? "";
+                  })
+                }
+              />
+            ))}
+            {mine.map((song) => (
+              <Button
+                key={`del-${song.id}`}
+                label={`删除《${song.name}》`}
+                onPress={() =>
+                  step("删除", async () => {
+                    await piano.deletemine(song.id);
+                    loadMine(mySearch.value);
+                    return `已从我的曲库删除《${song.name}》`;
+                  })
+                }
+              />
+            ))}
+          </Section>
+
+          <Section title={`${strings.queue} · ${queue.length} 首`}>
+            {queue.length === 0 ? <Text>{strings.queueEmpty}</Text> : null}
+            {queue.map((song, index) => (
+              <Text key={index}>
+                {index + 1}. 《{song.name}》 {song.meta}
+              </Text>
+            ))}
+            {queue.map((song, index) => (
+              <Button
+                key={`rm-${index}`}
+                label={`删除第 ${index + 1} 首《${song.name}》`}
+                onPress={() =>
+                  step("删除队列项", async () => {
+                    const view = await piano.queueremove(index);
+                    if (view) {
+                      setQueue(view.entries);
+                    }
+                    return `已从队列删除《${song.name}》`;
+                  })
+                }
+              />
+            ))}
             <Button
               label={strings.play}
               onPress={() => step("播放", () => piano.play())}
@@ -171,52 +376,40 @@ export default function App() {
               onPress={() => step("暂停/继续", () => piano.pauseresume())}
             />
             <Button
-              label="下一首（本版＝从头重播）"
+              label="下一首"
               onPress={() => step("下一首", () => piano.next())}
             />
             <Button
               label="停止"
               onPress={() => step("停止", () => piano.stop())}
             />
-            <Text>{strings.recognizeLater}</Text>
-          </Section>
-
-          <Section title="导入曲谱（验通道）">
             <Button
-              label={strings.clipboard}
-              onPress={() => step("剪贴板导入", () => piano.clipboard())}
-            />
-            <Button
-              label={strings.file}
-              onPress={() => step("文件导入", () => piano.pickfile())}
-            />
-          </Section>
-
-          <Section title={strings.builtin}>
-            <Text>{strings.builtinCount}</Text>
-            <Button
-              label={strings.builtinCheck}
-              onPress={() => step("检测曲库更新", () => piano.checkupdate())}
-            />
-          </Section>
-
-          <Section title={strings.library}>
-            <TextField placeholder={strings.search} text={search} />
-            <Button
-              label="回读输入框（验输入框存活）"
+              label="清空队列"
               onPress={() =>
-                step("输入框回读", () => piano.checkfield(search.value))
+                step("清空队列", async () => {
+                  const view = await piano.queueclear();
+                  if (view) {
+                    setQueue(view.entries);
+                  }
+                  return "队列已清空";
+                })
               }
             />
-            <Text>{strings.libraryEmpty}</Text>
-          </Section>
-
-          <Section title={strings.queue}>
-            <Text>{strings.queueEmpty}</Text>
           </Section>
 
           <Section title={strings.speed}>
-            <Text>变速在正式版装入（步进器组件单独验过再上）</Text>
+            <Text>当前速度：{speed.toFixed(2)}×（下一首开始生效）</Text>
+            <Button label="0.8×" onPress={() => setSpeed(0.8)} />
+            <Button label="1.0×" onPress={() => setSpeed(1)} />
+            <Button label="1.25×" onPress={() => setSpeed(1.25)} />
+            <Button
+              label="自定义 −0.05"
+              onPress={() => setSpeed(Math.max(0.5, speed - 0.05))}
+            />
+            <Button
+              label="自定义 +0.05"
+              onPress={() => setSpeed(Math.min(2, speed + 0.05))}
+            />
           </Section>
 
           <Section title={strings.dot}>
@@ -237,13 +430,14 @@ export default function App() {
             </Section>
             <Section title="校准（第一次必做）">
               <Text>
-                3. 回探针或本页点「识别按键位置」，识别完先看它逐个试弹 15
-                个键，全对上了再保存坐标。正式版会把识别装回本页。
+                3. 回到本页点「识别按键位置」，识别完先看它逐个试弹 15
+                个键，全对上了再点「保存识别到的坐标」。
               </Text>
             </Section>
             <Section title="选歌与播放">
               <Text>
-                4. 在内置曲库或我的曲库里点歌加入队列（本验证版先用内置的小星星片段验播放）。
+                4. 在内置曲库或我的曲库里点歌加入队列；自己的谱可用剪贴板或本地文件导入（只收未加密的
+                Sky Studio JSON）。
               </Text>
               <Text>
                 5. 点「开始播放」后切回光遇，服务会在游戏里自己弹，不用停在本页。
@@ -259,7 +453,8 @@ export default function App() {
             </Section>
             <Section title="更新">
               <Text>
-                8. 状态区的「检测更新」和曲库的「检测曲库更新」都连 GitHub（带国内直连镜像兜底）；提示有新版时，去 Swipt
+                8. 状态区的「检测更新」和曲库的「检测曲库更新」都连
+                GitHub（带国内直连镜像兜底）；提示有新版时，去 Swipt
                 的仓库页刷新订阅即可更新。
               </Text>
             </Section>
