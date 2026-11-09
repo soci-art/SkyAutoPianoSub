@@ -9,6 +9,7 @@ import {
   Spacer,
   Text,
   TextField,
+  Toggle,
   Toolbar,
   ToolbarItem,
 } from "@expo/ui/swift-ui";
@@ -19,12 +20,17 @@ import {
 } from "@expo/ui/swift-ui/modifiers";
 import { useEffect, useState } from "react";
 import { preferredLocalizations } from "@swipt/api/localization";
-import { actions, exit } from "@swipt/api/swiplet";
+import { actions, exit, useService } from "@swipt/api/swiplet";
 
 import locales from "../locales.json";
 import type extension from "./extension";
 import type { Calibration } from "./keys";
-import { writeCalibration } from "./storage";
+import {
+  readResult,
+  writeCalibration,
+  writeCommand,
+  type ProbeKind,
+} from "./storage";
 
 const table: Record<string, Partial<typeof locales.en>> = locales;
 const strings: typeof locales.en = Object.assign(
@@ -61,9 +67,10 @@ const parse = (fields: Fields): Calibration | null => {
 };
 
 export default function App() {
+  const service = useService<typeof extension>();
   const [fields, setFields] = useState<Fields>({ x0: "", y0: "", dx: "", dy: "" });
   const [screen, setScreen] = useState("");
-  const [running, setRunning] = useState<string | null>(null);
+  const [pending, setPending] = useState<number | null>(null);
   const [result, setResult] = useState("");
 
   useEffect(() => {
@@ -102,16 +109,50 @@ export default function App() {
     probe.defaults().then((next) => setFields(toFields(next))).catch(logError);
   };
 
-  const run = (name: string, task: (cal: Calibration) => Promise<string>) => {
-    if (!cal) {
+  // Poll for the service's result while a probe command is pending.
+  useEffect(() => {
+    if (pending === null) {
       return;
     }
-    setRunning(name);
-    setResult(strings.running);
-    task(cal)
-      .then(setResult)
-      .catch((error: Error) => setResult(String(error)))
-      .finally(() => setRunning(null));
+    let active = true;
+    const started = Date.now();
+    const timer = setInterval(() => {
+      readResult()
+        .then((entry) => {
+          if (!active) {
+            return;
+          }
+          if (entry && entry.id === pending) {
+            setResult(entry.text);
+            setPending(null);
+          } else if (Date.now() - started > 45_000) {
+            setResult(strings.timeout);
+            setPending(null);
+          }
+        })
+        .catch(() => {});
+    }, 600);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, [pending]);
+
+  // Queue a probe for the background service: it fires 6 seconds from
+  // now, giving the user time to switch to Sky first.
+  const queue = (kind: ProbeKind) => {
+    const id = Date.now();
+    writeCommand({
+      id,
+      kind,
+      cal: cal ?? { x0: 0, y0: 0, dx: 1, dy: 1 },
+      fireAt: id + 6_000,
+    })
+      .then(() => {
+        setPending(id);
+        setResult(strings.running);
+      })
+      .catch((error: Error) => setResult(String(error)));
   };
 
   const field = (key: keyof Fields, label: string) => (
@@ -124,19 +165,19 @@ export default function App() {
     </TextField>
   );
 
-  const probeRow = (
-    name: string,
-    label: string,
-    task: (cal: Calibration) => Promise<string>,
-  ) => (
+  const probeRow = (kind: ProbeKind, label: string, needsCal: boolean) => (
     <Button
-      onPress={() => run(name, task)}
-      modifiers={[disabled(running !== null || cal === null)]}
+      onPress={() => queue(kind)}
+      modifiers={[
+        disabled(
+          pending !== null || !service.enabled || (needsCal && cal === null),
+        ),
+      ]}
     >
       <HStack>
         <Text>{label}</Text>
         <Spacer />
-        {running === name ? <ProgressView /> : null}
+        {pending !== null ? <ProgressView /> : null}
       </HStack>
     </Button>
   );
@@ -151,6 +192,21 @@ export default function App() {
                 {strings.screen}: {screen}
               </Text>
             </Section>
+            <Section
+              header={<Text>{strings.service}</Text>}
+              footer={
+                service.status === "failed" ? (
+                  <Text>{service.error}</Text>
+                ) : undefined
+              }
+            >
+              <Toggle
+                label={strings.serviceToggle}
+                isOn={service.enabled}
+                onIsOnChange={(enabled) => service.setEnabled(enabled)}
+              />
+              {service.enabled ? null : <Text>{strings.serviceHint}</Text>}
+            </Section>
             <Section header={<Text>{strings.calibration}</Text>}>
               {field("x0", strings.x0)}
               {field("y0", strings.y0)}
@@ -164,27 +220,10 @@ export default function App() {
               </Button>
             </Section>
             <Section header={<Text>{strings.probes}</Text>}>
-              {probeRow("chord", strings.chord, (c) => probe.chord(c))}
-              {probeRow("tempo", strings.tempo, (c) => probe.tempo(c))}
-              {probeRow("sustain", strings.sustain, (c) => probe.sustain(c))}
-              <Button
-                onPress={() => {
-                  setRunning("detect");
-                  setResult(strings.running);
-                  probe
-                    .detect()
-                    .then(setResult)
-                    .catch((error: Error) => setResult(String(error)))
-                    .finally(() => setRunning(null));
-                }}
-                modifiers={[disabled(running !== null)]}
-              >
-                <HStack>
-                  <Text>{strings.detect}</Text>
-                  <Spacer />
-                  {running === "detect" ? <ProgressView /> : null}
-                </HStack>
-              </Button>
+              {probeRow("chord", strings.chord, true)}
+              {probeRow("tempo", strings.tempo, true)}
+              {probeRow("sustain", strings.sustain, true)}
+              {probeRow("detect", strings.detect, false)}
             </Section>
             {result ? (
               <Section header={<Text>{strings.result}</Text>}>

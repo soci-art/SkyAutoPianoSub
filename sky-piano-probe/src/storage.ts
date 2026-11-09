@@ -2,15 +2,48 @@ import { dataDirectory } from "@swipt/api/file-system";
 
 import type { Calibration } from "./keys";
 
-export const readCalibration = async (): Promise<Calibration | null> => {
+const readJson = async <T>(name: string): Promise<T | null> => {
   try {
-    return JSON.parse(
-      await dataDirectory.file("calibration.json").text(),
-    ) as Calibration;
+    return JSON.parse(await dataDirectory.file(name).text()) as T;
   } catch {
     return null;
   }
 };
 
+export const readCalibration = () =>
+  readJson<Calibration>("calibration.json");
+
 export const writeCalibration = (calibration: Calibration) =>
   dataDirectory.file("calibration.json").write(JSON.stringify(calibration));
+
+/**
+ * The interface only queues probe commands; the background service (the
+ * extension's run loop) executes them. This mirrors how Swipt's own
+ * service swiplets work: the UI writes files, the service polls them,
+ * so nothing long-running is ever tied to the app being in front.
+ */
+export type ProbeKind = "chord" | "tempo" | "sustain" | "detect";
+
+export interface ProbeCommand {
+  id: number;
+  kind: ProbeKind;
+  cal: Calibration;
+  /** Epoch ms at which the service should fire the probe. */
+  fireAt: number;
+}
+
+export interface ProbeResult {
+  id: number;
+  ok: boolean;
+  text: string;
+}
+
+export const writeCommand = (command: ProbeCommand) =>
+  dataDirectory.file("command.json").write(JSON.stringify(command));
+
+export const readCommand = () => readJson<ProbeCommand>("command.json");
+
+export const writeResult = (result: ProbeResult) =>
+  dataDirectory.file("result.json").write(JSON.stringify(result));
+
+export const readResult = () => readJson<ProbeResult>("result.json");
