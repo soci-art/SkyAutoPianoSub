@@ -23,7 +23,7 @@ import { actions, exit } from "@swipt/api/swiplet";
 
 import locales from "../locales.json";
 import type extension from "./extension";
-import type { Calibration } from "./keys";
+import { defaultCalibration, type Calibration } from "./keys";
 import { writeCalibration } from "./storage";
 
 const table: Record<string, Partial<typeof locales.en>> = locales;
@@ -36,6 +36,11 @@ const strings: typeof locales.en = Object.assign(
 );
 
 const probe = actions<typeof extension>();
+
+const VERSION = "0.3.3";
+/** Her phone's logical size, read successfully by 0.2.1: fallback when the
+ *  device-info call fails, so the probes stay usable. */
+const FALLBACK_SCREEN = { width: 932, height: 430 };
 
 const logError = (error: Error) => console.error(error);
 
@@ -63,33 +68,66 @@ const parse = (fields: Fields): Calibration | null => {
 export default function App() {
   const [fields, setFields] = useState<Fields>({ x0: "", y0: "", dx: "", dy: "" });
   const [screen, setScreen] = useState("");
+  const [checks, setChecks] = useState<string[]>([]);
   const [running, setRunning] = useState<string | null>(null);
   const [result, setResult] = useState("");
 
+  // 0.3.3 self-check: three steps, in order, each reported at the top of
+  // the page with its raw outcome. Step 1 is a plain call that touches no
+  // device API; steps 2 and 3 both start with device.info on the extension
+  // side. If the device step fails, the fields fall back to this phone's
+  // known size so the piano probes (which never call device.info) can run.
   useEffect(() => {
-    probe
-      .defaults()
-      .then((fallback) => {
-        if (!fallback) {
-          return;
+    let alive = true;
+    const note = (line: string) => {
+      if (alive) {
+        setChecks((old) => [...old, line]);
+      }
+    };
+    const fillIfEmpty = (cal: Calibration) =>
+      setFields((old) =>
+        Object.values(old).some((value) => value !== "") ? old : toFields(cal),
+      );
+    (async () => {
+      try {
+        const pong = await probe.ping();
+        note(pong ? "1 普通调用：通" : "1 普通调用：空结果");
+      } catch (error) {
+        note(`1 普通调用失败：${String(error)}`);
+      }
+      try {
+        const info = await probe.info();
+        if (info) {
+          setScreen(`${info.width} × ${info.height}`);
+          if (info.saved) {
+            setFields(toFields(info.saved));
+          }
+          note("2 设备信息：通");
+        } else {
+          note("2 设备信息：空结果");
         }
-        setFields((old) =>
-          Object.values(old).some((value) => value !== "") ? old : toFields(fallback),
-        );
-      })
-      .catch((error: Error) => setResult(String(error)));
-    probe
-      .info()
-      .then((info) => {
-        if (!info) {
-          return;
+      } catch (error) {
+        note(`2 设备信息失败：${String(error)}`);
+      }
+      try {
+        const fallback = await probe.defaults();
+        if (fallback) {
+          fillIfEmpty(fallback);
+          note("3 默认校准：通");
+        } else {
+          note("3 默认校准：空结果");
         }
-        setScreen(`${info.width} × ${info.height}`);
-        if (info.saved) {
-          setFields(toFields(info.saved));
-        }
-      })
-      .catch((error: Error) => setResult(String(error)));
+      } catch (error) {
+        note(`3 默认校准失败：${String(error)}`);
+      }
+      fillIfEmpty(defaultCalibration(FALLBACK_SCREEN.width, FALLBACK_SCREEN.height));
+      setScreen(
+        (old) => old || `${FALLBACK_SCREEN.width} × ${FALLBACK_SCREEN.height}（兜底）`,
+      );
+    })().catch((error) => note(`自检异常：${String(error)}`));
+    return () => {
+      alive = false;
+    };
   }, []);
 
   const cal = parse(fields);
@@ -156,10 +194,19 @@ export default function App() {
       <NavigationStack>
         <Toolbar modifiers={[navigationTitle(strings.title)]}>
           <Form>
-            <Section header={<Text>{strings.hint}</Text>}>
+            <Section header={<Text>{strings.selfcheck}</Text>}>
+              <Text>
+                {strings.title} {VERSION}
+              </Text>
+              {checks.map((line, index) => (
+                <Text key={index}>{line}</Text>
+              ))}
               <Text>
                 {strings.screen}: {screen}
               </Text>
+            </Section>
+            <Section header={<Text>{strings.hint}</Text>}>
+              <Text>{strings.hintBody}</Text>
             </Section>
             <Section header={<Text>{strings.calibration}</Text>}>
               {field("x0", strings.x0)}

@@ -196,6 +196,12 @@ const runDetect = async (signal: AbortSignal) => {
 
 export default defineExtension({
   actions: {
+    ping: defineAction({
+      title: "Ping: plain call, no device access",
+      output: report,
+      run: async () => "pong",
+    }),
+
     info: defineAction({
       title: "Screen size and saved calibration",
       output: infoResult,
