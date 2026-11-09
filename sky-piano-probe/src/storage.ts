@@ -17,18 +17,6 @@ export const writeCalibration = (calibration: Calibration) =>
   dataDirectory.file("calibration.json").write(JSON.stringify(calibration));
 
 /**
- * Push-notification address (Bark/ntfy) for recognition success,
- * stored as {url: string} in notify.json. An empty string means off.
- */
-export const readNotifyUrl = async (): Promise<string> => {
-  const data = await readJson<{ url: string }>("notify.json");
-  return data?.url ?? "";
-};
-
-export const writeNotifyUrl = (url: string) =>
-  dataDirectory.file("notify.json").write(JSON.stringify({ url }));
-
-/**
  * The interface only queues probe commands; the background service (the
  * extension's run loop) executes them. This mirrors how Swipt's own
  * service swiplets work: the UI writes files, the service polls them,

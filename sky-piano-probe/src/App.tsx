@@ -26,7 +26,7 @@ const strings: typeof locales.en = Object.assign(
 
 const probe = actions<typeof extension>();
 
-const VERSION = "0.4.0";
+const VERSION = "0.4.1";
 /** Her phone's logical size, read successfully by 0.2.1. */
 const FALLBACK_SCREEN = { width: 932, height: 430 };
 // Fallback calibration, used until the page learns the saved one (a
@@ -45,10 +45,11 @@ export default function App() {
   // Text, Button, NavigationStack, Host): the TextFields, the Toolbar
   // back button, ProgressView and HStack/Spacer rows are all gone,
   // and opening the page still makes no call. That rule still holds
-  // in 0.4.0. What changed: the manual-calibration section is deleted
+  // in 0.4.1. What changed: the manual-calibration section is deleted
   // (Grace found it too troublesome — auto-recognition is the only
-  // calibration path now), and a notification section (two plain
-  // Buttons and a hint) was added.
+  // calibration path now), and the notification section that 0.4.0
+  // added (two Buttons and a hint) is gone again in 0.4.1 — Grace
+  // decided she did not want the push notification after all.
   const [cal, setCal] = useState<Calibration>(CAL);
   const [lines, setLines] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
@@ -146,17 +147,6 @@ export default function App() {
             <Button
               label={strings.sustain}
               onPress={() => step("探针三", () => probe.sustain(cal))}
-            />
-          </Section>
-          <Section title={strings.notify}>
-            <Text>{strings.notifyHint}</Text>
-            <Button
-              label={strings.setNotify}
-              onPress={() => step("设置通知", () => probe.setnotify())}
-            />
-            <Button
-              label={strings.clearNotify}
-              onPress={() => step("关闭通知", () => probe.clearnotify())}
             />
           </Section>
           {fit ? (

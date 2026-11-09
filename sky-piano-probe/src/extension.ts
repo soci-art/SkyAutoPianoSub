@@ -10,12 +10,7 @@ import {
   keyPoint,
   type Calibration,
 } from "./keys";
-import {
-  readCalibration,
-  readNotifyUrl,
-  writeCalibration,
-  writeNotifyUrl,
-} from "./storage";
+import { readCalibration, writeCalibration } from "./storage";
 
 /** A chord finger stays down this long: first sample presses, last releases. */
 const chordHoldMs = 350;
@@ -223,7 +218,7 @@ const runSustain = async (cal: Calibration, signal: AbortSignal) => {
   return `sustain probe sent: key 1 held (call took ${Date.now() - started} ms); ${launch}`;
 };
 
-// Auto recognition (Grace's request), fourth algorithm (0.4.0).
+// Auto recognition (Grace's request), fifth algorithm (0.4.1).
 // 0.3.7's clustering fit failed on noise. 0.3.8's lattice search was
 // worse: it reported a false 15/15 on a bogus grid (x0 86, y0 80,
 // dx 93, dy 44 — dy smaller than one key) and SAVED it. The causes
@@ -252,12 +247,34 @@ const runSustain = async (cal: Calibration, signal: AbortSignal) => {
 // - all geometry is fractional (steps, windows, dedupe radius), so
 //   other screen sizes and screenshot scales search identically,
 //   and a portrait screenshot is rotated to landscape first;
-// - on success a push notification goes out (see pushNotify):
-//   Grace is in the game, not on this page, when recognition ends;
 // - the manual calibration section and its tapkey action are gone.
+// 0.4.1 changes, per Grace ("drop the notification; recognition
+// still comes back incomplete when the background is a bit busy"):
+// - the push notification is REMOVED entirely: its two actions,
+//   the push helper and its success-path call are all gone —
+//   Grace reversed the 0.4.0 decision after trying it. No
+//   network code remains in this extension;
+// - local adaptive thresholding: the panel/band region is ALSO
+//   processed as a 3x2 grid of tiles, each with its own otsu level,
+//   so a lighting gradient across the panel no longer loses the
+//   keys on its dim side;
+// - template self-bootstrap: once a first pass locks at least 8
+//   keys, a matched key (preferably one with its inner symbol)
+//   becomes a template and findAll fishes sibling keys out of the
+//   whole frame — keys the component channels missed entirely;
+// - missing-cell completion: a guarded fit with 10-14 real keys is
+//   completed to 15 by the lattice itself (synthetic entries at
+//   exact cell centers). The result text names the inferred keys
+//   so Grace can watch exactly those during the verification
+//   taps; a completed fit counts only with >= 10 real keys.
 interface GridFit {
   cal: Calibration;
+  /** Cells claimed in total, after completion (real + synthetic). */
   found: number;
+  /** Cells claimed by real (non-synthetic) candidates. */
+  realFound: number;
+  /** 0-based key indexes whose cells completion filled by inference. */
+  synthKeys: number[];
   /** How many of the matched candidates carry an inner symbol. */
   paired: number;
 }
@@ -275,6 +292,12 @@ interface PoolEntry {
    * at 25-65% of its width — the key's inner symbol (0.4.0).
    */
   paired: boolean;
+  /**
+   * True only for entries invented by missing-cell completion
+   * (0.4.1): placed at an exact lattice center, never measured.
+   * Recognition bookkeeping only — they never reach storage.
+   */
+  synthetic?: boolean;
 }
 
 /** A rectangle in screen points, used to bound hypothesis search. */
@@ -515,7 +538,7 @@ const fitLattice = (
         paired === current.paired &&
         distToPrior(cal) < distToPrior(current.cal))
     ) {
-      state.best = { cal, found, paired };
+      state.best = { cal, found, realFound: found, synthKeys: [], paired };
     }
   };
   // (a) local search around the prior. Steps and windows are screen
@@ -633,57 +656,110 @@ const fitLattice = (
   const refinedMatched = matchCells(pool, refined, tolX, tolY);
   const refinedFound = countMatched(refinedMatched);
   if (refinedFound >= winner.found && sizeConsistency(refinedMatched) >= 0.8) {
-    return { cal: refined, found: refinedFound, paired: pairedCount(refinedMatched) };
+    return {
+      cal: refined,
+      found: refinedFound,
+      realFound: refinedFound,
+      synthKeys: [],
+      paired: pairedCount(refinedMatched),
+    };
   }
   return winner;
 };
 
 /**
- * Recognition-success push (0.4.0). The host API has no notification,
- * vibration or sound call, so the only way to reach Grace while she
- * is in the game is a push service: the extension sends to her
- * Bark/ntfy address and the service delivers a real iOS banner.
- * Never throws; returns a short status string for the result text.
+ * Missing-cell completion (0.4.1). A fit that passed every guard
+ * with 10-14 real keys is very likely the true grid with a few keys
+ * lost to a busy background; the lattice itself says where the
+ * missing keys must be. Fill each empty cell with a synthetic entry
+ * at its exact center and re-run the exclusive matching on the
+ * augmented pool: the completion is accepted only if every cell
+ * then claims an entry, at least 10 claims stay real, and the real
+ * claims remain size-consistent. Synthetics exist only inside this
+ * per-attempt bookkeeping — never in the shared pool, never saved.
  */
-const pushNotify = async (title: string, body: string): Promise<string> => {
-  try {
-    const url = (await readNotifyUrl()).trim();
-    if (!url) {
-      return "未设置通知";
-    }
-    let host = "";
-    try {
-      host = new URL(url).hostname;
-    } catch {
-      host = "";
-    }
-    const options: RequestInit = {};
-    if (
-      typeof AbortSignal !== "undefined" &&
-      typeof AbortSignal.timeout === "function"
-    ) {
-      options.signal = AbortSignal.timeout(5000);
-    }
-    let response: Response;
-    if (host.includes("ntfy")) {
-      // ntfy: POST the text to the topic URL. Its Title header only
-      // takes ASCII, so the title rides as the body's first line.
-      response = await fetch(url, {
-        ...options,
-        method: "POST",
-        body: `${title}\n${body}`,
-      });
-    } else {
-      // Bark-style: GET <address>/<title>/<body>.
-      response = await fetch(
-        `${url}/${encodeURIComponent(title)}/${encodeURIComponent(body)}`,
-        options,
-      );
-    }
-    return response.ok ? "通知已发送" : `通知发送失败（HTTP ${response.status}）`;
-  } catch (error) {
-    return `通知发送失败（${String(error)}）`;
+const completeLattice = (
+  fit: GridFit,
+  pool: PoolEntry[],
+  width: number,
+  height: number,
+): GridFit => {
+  if (fit.found < 10 || fit.found >= 15) {
+    return fit;
   }
+  const tolX = width * 0.032;
+  const tolY = height * 0.055;
+  const matched = matchCells(pool, fit.cal, tolX, tolY);
+  const real = matched.filter(
+    (entry): entry is PoolEntry => entry !== null && !entry.synthetic,
+  );
+  if (real.length !== fit.found || sizeConsistency(matched) < 0.8) {
+    return fit;
+  }
+  const medianOf = (values: number[]): number => {
+    const sorted = [...values].sort((a, b) => a - b);
+    return sorted[Math.floor(sorted.length / 2)];
+  };
+  const medianW = medianOf(real.map((entry) => entry.w));
+  const medianH = medianOf(real.map((entry) => entry.h));
+  const synthetic: PoolEntry[] = [];
+  const synthKeys: number[] = [];
+  matched.forEach((entry, key) => {
+    if (entry) {
+      return;
+    }
+    const [x, y] = keyPoint(fit.cal, key);
+    synthetic.push({
+      x,
+      y,
+      w: medianW,
+      h: medianH,
+      rounds: 2,
+      paired: false,
+      synthetic: true,
+    });
+    synthKeys.push(key);
+  });
+  const rematched = matchCells([...pool, ...synthetic], fit.cal, tolX, tolY);
+  const realMatched = rematched.map((entry) =>
+    entry && !entry.synthetic ? entry : null,
+  );
+  const realFound = countMatched(realMatched);
+  if (
+    countMatched(rematched) === 15 &&
+    realFound >= 10 &&
+    sizeConsistency(realMatched) >= 0.8
+  ) {
+    return {
+      cal: fit.cal,
+      found: 15,
+      realFound,
+      synthKeys,
+      paired: fit.paired,
+    };
+  }
+  return fit;
+};
+
+/**
+ * Rank two fits: total claimed cells first (a completed fit beats
+ * an incomplete one), then real claims, then the inner-symbol
+ * count. Used for attempt-vs-attempt and template-channel choices.
+ */
+const preferFit = (a: GridFit | null, b: GridFit | null): GridFit | null => {
+  if (!a) {
+    return b;
+  }
+  if (!b) {
+    return a;
+  }
+  if (a.found !== b.found) {
+    return a.found > b.found ? a : b;
+  }
+  if (a.realFound !== b.realFound) {
+    return a.realFound > b.realFound ? a : b;
+  }
+  return a.paired >= b.paired ? a : b;
 };
 
 const runDetect = async (signal: AbortSignal): Promise<RecognizeResult> => {
@@ -699,16 +775,21 @@ const runDetect = async (signal: AbortSignal): Promise<RecognizeResult> => {
   lines.push(`屏幕 ${size.width}x${size.height}pt；${launch}`);
 
   const succeed = async (fit: GridFit): Promise<RecognizeResult> => {
-    const note = await pushNotify(
-      "光遇弹琴探针：识别到了",
-      `命中 ${fit.found}/15，正在逐键试弹：x0 ${fit.cal.x0}、y0 ${fit.cal.y0}、dx ${fit.cal.dx}、dy ${fit.cal.dy}`,
-    );
+    const synthNote =
+      fit.synthKeys.length > 0
+        ? `，其中 ${fit.realFound} 个实测、${fit.synthKeys.length} 个按格点推算`
+        : "";
     lines.push(
-      `识别到键格（命中 ${fit.found}/15）：x0 ${fit.cal.x0}、y0 ${fit.cal.y0}、dx ${fit.cal.dx}、dy ${fit.cal.dy}。正在逐键试弹（第 1 键到第 15 键，逐行从左到右，每个约 0.35 秒）——先看发亮顺序对不对，这组坐标还没保存；试弹对了，回到本页点「保存识别到的坐标」。`,
+      `识别到键格（命中 ${fit.found}/15${synthNote}）：x0 ${fit.cal.x0}、y0 ${fit.cal.y0}、dx ${fit.cal.dx}、dy ${fit.cal.dy}。`,
     );
-    if (note !== "未设置通知") {
-      lines.push(`（${note}）`);
+    if (fit.synthKeys.length > 0) {
+      lines.push(
+        `推算的键是第 ${fit.synthKeys.map((key) => key + 1).join("、")} 键——试弹时重点看这几个有没有压准。`,
+      );
     }
+    lines.push(
+      "正在逐键试弹（第 1 键到第 15 键，逐行从左到右，每个约 0.35 秒）——先看发亮顺序对不对，这组坐标还没保存；试弹对了，回到本页点「保存识别到的坐标」。",
+    );
     for (let key = 0; key < 15; key++) {
       await input.tap(keyPoint(fit.cal, key), { signal });
       await sleep(350, { signal });
@@ -726,6 +807,11 @@ const runDetect = async (signal: AbortSignal): Promise<RecognizeResult> => {
     let prior: Calibration = loadedPrior;
     let band: PtBand | undefined;
     let ctxCache: { key: string; ctx: ShotCtx } | null = null;
+    // First screenshot of this attempt and its geometry: the
+    // template channel crops a known key out of it and searches
+    // the same frame for its siblings.
+    let firstShot: RasterImage | null = null;
+    let firstCtx: ShotCtx | null = null;
 
     const addToPool = (entry: PoolEntry) => {
       // Dedupe radius is a screen fraction now (about 6 pt on
@@ -835,6 +921,7 @@ const runDetect = async (signal: AbortSignal): Promise<RecognizeResult> => {
       offsetY: number,
       withUpscale: boolean,
       ctx: ShotCtx,
+      opts?: { otsuOnlyPlain?: boolean },
     ) => {
       const levels: { img: RasterImage; back: number; suffix: string }[] = [
         { img: base, back: 1, suffix: "" },
@@ -844,10 +931,14 @@ const runDetect = async (signal: AbortSignal): Promise<RecognizeResult> => {
       }
       for (const { img, back, suffix } of levels) {
         const gray = img.grayscale();
+        // The local adaptive channel (tiles) runs otsu only, plain
+        // variant — its value is the per-tile level, not more
+        // variants of the same picture.
+        const otsuOnly = opts?.otsuOnlyPlain === true;
         const thresholds: { level: number | "otsu"; name: string }[] = [
           { level: "otsu", name: "otsu" },
         ];
-        if (wide) {
+        if (wide && !otsuOnly) {
           thresholds.push(
             { level: 0.35, name: "0.35" },
             { level: 0.65, name: "0.65" },
@@ -858,7 +949,7 @@ const runDetect = async (signal: AbortSignal): Promise<RecognizeResult> => {
           for (const inverted of [false, true]) {
             const oriented = inverted ? binary.invert() : binary;
             const variants: { img: RasterImage; suffix: string }[] =
-              level === "otsu"
+              level === "otsu" && !otsuOnly
                 ? [
                     { img: oriented, suffix: "" },
                     { img: oriented.dilate(1), suffix: "+dilate" },
@@ -925,6 +1016,8 @@ const runDetect = async (signal: AbortSignal): Promise<RecognizeResult> => {
       }
       const ctx = ctxCache.ctx;
       if (s === 0) {
+        firstShot = shot;
+        firstCtx = ctx;
         if (
           ctx.panelPrior &&
           isPlausibleCalibration(ctx.panelPrior, size.width, size.height)
@@ -942,6 +1035,34 @@ const runDetect = async (signal: AbortSignal): Promise<RecognizeResult> => {
         ctx,
       );
       await collectFrom("full", shot, 0, 0, false, ctx);
+      // Local adaptive channel (0.4.1): the region again as a 3x2
+      // grid of tiles, each thresholded at its OWN otsu level. A
+      // global level loses keys where a lighting gradient pushes
+      // one side of the panel across it; per-tile levels do not.
+      const regionImg = shot.crop(ctx.regionRect);
+      const tilesX = 3;
+      const tilesY = 2;
+      const tileW = Math.floor(regionImg.width / tilesX);
+      const tileH = Math.floor(regionImg.height / tilesY);
+      if (tileW >= 16 && tileH >= 16) {
+        for (let ty = 0; ty < tilesY; ty++) {
+          for (let tx = 0; tx < tilesX; tx++) {
+            const tw =
+              tx === tilesX - 1 ? regionImg.width - tileW * tx : tileW;
+            const th =
+              ty === tilesY - 1 ? regionImg.height - tileH * ty : tileH;
+            await collectFrom(
+              `local ${tx + 1},${ty + 1}`,
+              regionImg.crop([tileW * tx, tileH * ty, tw, th]),
+              ctx.regionRect[0] + tileW * tx,
+              ctx.regionRect[1] + tileH * ty,
+              false,
+              ctx,
+              { otsuOnlyPlain: true },
+            );
+          }
+        }
+      }
     }
 
     // Dual feature: a real key is a frame ring with a smaller symbol
@@ -970,35 +1091,146 @@ const runDetect = async (signal: AbortSignal): Promise<RecognizeResult> => {
     lines.push(
       `${tag} 候选池 ${pool.length} 个，其中 ${stable.length} 个在至少两轮里都出现（稳定候选），${pairedCount} 个带内符号。`,
     );
+    const fitFrom = (entries: PoolEntry[]): GridFit | null =>
+      fitLattice(entries, size.width, size.height, prior, wide, band);
     // Regression guard from 0.3.9: prefer the cross-round-stable
     // subset; fall back to the full pool when it cannot lock.
     let fit: GridFit | null = null;
     if (stable.length >= 10) {
-      fit = fitLattice(stable, size.width, size.height, prior, wide, band);
+      fit = fitFrom(stable);
     }
     if (!fit || fit.found < 12) {
-      const fullFit = fitLattice(pool, size.width, size.height, prior, wide, band);
+      const fullFit = fitFrom(pool);
       if (fullFit && (!fit || fullFit.found > fit.found)) {
         fit = fullFit;
       }
+    }
+    // Template self-bootstrap (0.4.1): with at least 8 keys locked,
+    // one of them — preferring a paired key, and a second one from
+    // another row when available — becomes a template; findAll then
+    // fishes sibling keys out of the whole first frame, including
+    // keys every component channel missed. Template hits enter the
+    // pool as corroborated candidates (rounds 2). Synthetics can
+    // never be a template source: completion has not run yet, and
+    // matched entries here are real by construction. Any failure in
+    // this channel is logged and skipped, never fatal.
+    if (fit && fit.found >= 8 && fit.found < 15 && firstShot && firstCtx) {
+      const shot = firstShot;
+      const ctx = firstCtx;
+      try {
+        const matched = matchCells(
+          pool,
+          fit.cal,
+          size.width * 0.032,
+          size.height * 0.055,
+        );
+        const picks: { key: number; entry: PoolEntry }[] = [];
+        matched.forEach((entry, key) => {
+          if (entry && !entry.synthetic) {
+            picks.push({ key, entry });
+          }
+        });
+        picks.sort(
+          (a, b) => Number(b.entry.paired) - Number(a.entry.paired),
+        );
+        const chosen: { key: number; entry: PoolEntry }[] = [];
+        for (const pick of picks) {
+          if (chosen.length >= 2) {
+            break;
+          }
+          if (
+            chosen.length === 1 &&
+            Math.floor(pick.key / 5) === Math.floor(chosen[0].key / 5)
+          ) {
+            continue;
+          }
+          chosen.push(pick);
+        }
+        if (chosen.length === 0) {
+          lines.push(`${tag} 模板通道：没有可用的已匹配键，跳过。`);
+        } else {
+          const grayFull = shot.grayscale();
+          for (const { key, entry } of chosen) {
+            // Pool entries live in points; the template crop needs
+            // screenshot pixels — invert the toPt conversion.
+            const pxPerPtX = shot.width / size.width;
+            const pxPerPtY = shot.height / size.height;
+            const frameW = entry.w * pxPerPtX;
+            const frameH = entry.h * pxPerPtY;
+            const cropW = Math.max(8, Math.round(frameW * 1.3));
+            const cropH = Math.max(8, Math.round(frameH * 1.3));
+            const cropX = Math.min(
+              Math.max(0, Math.round(entry.x * pxPerPtX - cropW / 2)),
+              Math.max(0, shot.width - cropW),
+            );
+            const cropY = Math.min(
+              Math.max(0, Math.round(entry.y * pxPerPtY - cropH / 2)),
+              Math.max(0, shot.height - cropH),
+            );
+            const template = grayFull.crop([cropX, cropY, cropW, cropH]);
+            const matches = await grayFull.findAll(template, {
+              threshold: 0.75,
+              region: ctx.regionRect,
+              scales: [0.9, 1.0, 1.1],
+              limit: 40,
+              signal,
+            });
+            let added = 0;
+            for (const match of matches) {
+              const hit: PoolEntry = {
+                x: ctx.toPtX(match.center[0]),
+                y: ctx.toPtY(match.center[1]),
+                w: ctx.toPtX(match.frame[2]),
+                h: ctx.toPtY(match.frame[3]),
+                rounds: 2,
+                paired: entry.paired,
+              };
+              raw.push(hit);
+              addToPool(hit);
+              added += 1;
+            }
+            lines.push(
+              `${tag} 模板通道：用第 ${key + 1} 键当模板，捞回 ${added} 个候选。`,
+            );
+          }
+          const stable2 = pool.filter((entry) => entry.rounds >= 2);
+          let refit: GridFit | null = null;
+          if (stable2.length >= 10) {
+            refit = fitFrom(stable2);
+          }
+          const fullRefit = fitFrom(pool);
+          refit = preferFit(refit, fullRefit);
+          if (refit && fit && refit.found > fit.found) {
+            fit = refit;
+          }
+        }
+      } catch (error) {
+        lines.push(`${tag} 模板通道出错（${String(error)}），跳过。`);
+      }
+    }
+    // Missing-cell completion (0.4.1): fill a guarded 10-14 fit out
+    // to 15 from the lattice itself. The synthetics live only in
+    // the returned fit (see completeLattice), never in this pool.
+    if (fit) {
+      fit = completeLattice(fit, pool, size.width, size.height);
     }
     return fit;
   };
 
   const first = await runAttempt(false, "第一轮");
-  if (first && first.found >= 13) {
+  if (first && first.found >= 13 && first.realFound >= 10) {
     return succeed(first);
   }
   lines.push(
-    `第一轮最佳命中 ${first ? first.found : 0}/15，没到 13，自动换参数再认一轮。`,
+    `第一轮最佳命中 ${first ? first.found : 0}/15（实测 ${first ? first.realFound : 0} 个），没到 13，自动换参数再认一轮。`,
   );
   const second = await runAttempt(true, "第二轮");
-  const best = second && (!first || second.found > first.found) ? second : first;
-  if (best && best.found >= 12) {
+  const best = preferFit(first, second);
+  if (best && best.found >= 12 && best.realFound >= 10) {
     return succeed(best);
   }
   lines.push(
-    `自动识别没锁定键格（最佳格点命中 ${best ? best.found : 0}/15），坐标没改。换个背景干净点的地方、把面板打开等一秒再试。`,
+    `自动识别没锁定键格（最佳格点命中 ${best ? best.found : 0}/15，实测 ${best ? best.realFound : 0} 个），坐标没改。换个背景干净点的地方、把面板打开等一秒再试。`,
   );
   return { text: lines.join("\n"), fit: null };
 };
@@ -1079,51 +1311,6 @@ export default defineExtension({
         };
         await writeCalibration(clean);
         return `校准已保存：x0 ${clean.x0}、y0 ${clean.y0}、dx ${clean.dx}、dy ${clean.dy}`;
-      },
-    }),
-
-    setnotify: defineAction({
-      title: "Set the notification address from the clipboard (Bark/ntfy)",
-      output: report,
-      run: async (_, { signal }) => {
-        const text = ((await device.pasteboard({ signal })) ?? "").trim();
-        if (!text) {
-          return "剪贴板是空的：先在 Bark 或 ntfy 里复制你的推送地址，再点这个按钮。";
-        }
-        let parsed: URL | null = null;
-        try {
-          parsed = new URL(text);
-        } catch {
-          parsed = null;
-        }
-        const accepted =
-          parsed !== null &&
-          parsed.protocol === "https:" &&
-          (parsed.hostname === "api.day.app" ||
-            parsed.hostname === "ntfy.sh" ||
-            parsed.hostname.endsWith(".ntfy.sh") ||
-            text.includes("day.app"));
-        if (!parsed || !accepted) {
-          return `剪贴板里的内容不像推送地址（要以 https:// 开头，Bark 或 ntfy 的地址）。读到的是：${text.slice(0, 60)}`;
-        }
-        await writeNotifyUrl(text.replace(/\/+$/, ""));
-        const test = await pushNotify(
-          "光遇弹琴探针",
-          "通知设置好了：以后识别成功会像这样通知你。",
-        );
-        if (test === "通知已发送") {
-          return "通知地址已保存：以后识别成功会发一条系统通知到这台手机。已发送测试通知，看手机顶部有没有横幅。";
-        }
-        return `通知地址已保存：以后识别成功会发一条系统通知到这台手机。发送失败：${test.replace(/^通知发送失败/, "")} — 地址先存下了。`;
-      },
-    }),
-
-    clearnotify: defineAction({
-      title: "Turn recognition notifications off",
-      output: report,
-      run: async () => {
-        await writeNotifyUrl("");
-        return "通知已关闭。";
       },
     }),
   },
