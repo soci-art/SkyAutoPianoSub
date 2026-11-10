@@ -33,7 +33,7 @@ const strings: typeof locales.en = Object.assign(
 
 const piano = actions<typeof extension>();
 
-const VERSION = "0.2.5";
+const VERSION = "0.2.6";
 const LIST_LIMIT = 30;
 
 interface SongEntry {
