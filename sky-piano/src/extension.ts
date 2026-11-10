@@ -71,7 +71,7 @@ import {
  * confirm-before-save gate, dual update checks over the mirrors.
  */
 
-const VERSION = "0.2.6";
+const VERSION = "0.2.7";
 const FEED_URL =
   "https://github.com/soci-art/SkyAutoPiano/releases/latest/download/swiplets.json";
 const FEED_MIRRORS = [
@@ -1247,7 +1247,7 @@ export default defineExtension({
     play: control("play", "Start playing the queue", false),
 
     pauseresume: defineAction({
-      title: "Pause or resume playback",
+      title: "暂停/继续",
       expose: ["shortcuts"],
       output: report,
       run: async (_input, { caller }) => {
@@ -1259,8 +1259,8 @@ export default defineExtension({
       },
     }),
 
-    next: control("next", "Skip to the next song in the queue", true),
-    stop: control("stop", "Stop playback", true),
+    next: control("next", "下一首", true),
+    stop: control("stop", "停止播放", true),
 
     clipboard: defineAction({
       title: "Import a sheet from the pasteboard into my library",
