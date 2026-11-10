@@ -2,6 +2,7 @@ import {
   Button,
   Host,
   List,
+  ListForEach,
   NavigationDestination,
   NavigationLink,
   NavigationStack,
@@ -32,7 +33,7 @@ const strings: typeof locales.en = Object.assign(
 
 const piano = actions<typeof extension>();
 
-const VERSION = "0.2.1";
+const VERSION = "0.2.2";
 const LIST_LIMIT = 30;
 
 interface SongEntry {
@@ -50,7 +51,7 @@ const stateText = (state: string) =>
   state === "playing" ? "播放中" : state === "paused" ? "已暂停" : "待机";
 
 export default function App() {
-  // Formal version 0.2.1. Main page: status, import, library entry
+  // Formal version 0.2.2. Main page: status, import, library entry
   // rows, play entry row + transport buttons, speed, dot help. The
   // libraries and the full queue live on second-level pages
   // (NavigationLink/Destination, same pattern as the tutorial).
@@ -477,30 +478,58 @@ export default function App() {
 
         <NavigationDestination value="queuepage">
           <List modifiers={[navigationTitle("播放列表")]}>
-            <Section title={`共 ${queue.length} 首 · 按顺序播放 · 左划删除`}>
+            <Section title={`共 ${queue.length} 首 · 按顺序播放 · 左划删除 · 长按拖动排序`}>
               {queue.length === 0 ? <Text>{strings.queueEmpty}</Text> : null}
-              {queue.map((song, index) => (
-                <SwipeActions key={index}>
-                  <Text>
-                    {index + 1}. 《{song.name}》 {song.meta}
-                    {nowPlaying && queuePos === index + 1 ? " · 播放中" : ""}
-                  </Text>
-                  <SwipeActions.Actions edge="trailing">
-                    <Button
-                      label="删除"
-                      onPress={() =>
-                        step("删除队列项", async () => {
-                          const view = await piano.queueremove(index);
-                          if (view) {
-                            setQueue(view.entries);
-                          }
-                          return `已从队列删除《${song.name}》`;
-                        })
+              <ListForEach
+                data={queue}
+                keyExtractor={(song, index) => `${index}:${song.name}`}
+                onMove={(sources, destination) => {
+                  const from = sources[0];
+                  if (from === undefined) {
+                    return;
+                  }
+                  const to =
+                    destination > from ? destination - 1 : destination;
+                  if (to === from) {
+                    return;
+                  }
+                  const next = [...queue];
+                  const [moved] = next.splice(from, 1);
+                  next.splice(to, 0, moved);
+                  setQueue(next);
+                  piano
+                    .queuemove({ from, to })
+                    .then((view) => {
+                      if (view) {
+                        setQueue(view.entries);
                       }
-                    />
-                  </SwipeActions.Actions>
-                </SwipeActions>
-              ))}
+                    })
+                    .catch(() => undefined);
+                }}
+              >
+                {({ item: song, index }) => (
+                  <SwipeActions>
+                    <Text>
+                      {index + 1}. 《{song.name}》 {song.meta}
+                      {nowPlaying && queuePos === index + 1 ? " · 播放中" : ""}
+                    </Text>
+                    <SwipeActions.Actions edge="trailing">
+                      <Button
+                        label="删除"
+                        onPress={() =>
+                          step("删除队列项", async () => {
+                            const view = await piano.queueremove(index);
+                            if (view) {
+                              setQueue(view.entries);
+                            }
+                            return `已从队列删除《${song.name}》`;
+                          })
+                        }
+                      />
+                    </SwipeActions.Actions>
+                  </SwipeActions>
+                )}
+              </ListForEach>
             </Section>
             <Section>
               <Button

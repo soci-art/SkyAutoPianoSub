@@ -39,17 +39,27 @@ import {
 } from "./storage";
 
 /**
- * Sky Piano 0.2.1 - second-level library pages, swipe-to-delete, per Grace's
- * call to skip the staged channel checks and ship the library at
- * once: built-in library (1,623 songs in assets), my library
- * (clipboard / file imports, persisted), queue, resident player
+ * Sky Piano 0.2.2 - playback smoothness pass (Grace felt stutter on
+ * device): the player no longer discovers due notes on a coarse
+ * 120 ms poll tick. While playing it fine-waits the last stretch
+ * before each group, starts the send LEAD_MS early to absorb the
+ * host's injection time, fires late groups back to back, and writes
+ * the status file at most every 2 s instead of after every group.
+ * Also adds queue reordering (queuemove) for the playlist page's
+ * long-press drag, and a dense-passage dispatch mode: checked
+ * against the host source (internal/device/phone_input.go), the
+ * host quantizes every touch stream to 20 ms frames, tap() holds
+ * only 1 ms, and each call is exactly two HID round trips - so
+ * the entire song is pre-compiled into 20 ms frames and streamed
+ * as 250 ms touch() windows, keeping per-second call volume flat
+ * no matter how dense the sheet gets. Everything else is 0.2.1: built-in library
+ * (1,623 songs in assets), my library, queue, resident player
  * service (absolute-timeline playback, chords of 1-2 together and
  * 3+ rolled at 30 ms, speed control), key recognition with the
- * confirm-before-save gate, and dual update checks over the
- * domestic mirrors.
+ * confirm-before-save gate, dual update checks over the mirrors.
  */
 
-const VERSION = "0.2.1";
+const VERSION = "0.2.2";
 const FEED_URL =
   "https://github.com/soci-art/Sky-Piano/releases/latest/download/swiplets.json";
 const FEED_MIRRORS = [
@@ -62,6 +72,24 @@ const POLL_MS = 120;
 const TAP_HOLD_MS = 90;
 /** Gap between rolled notes when 3+ keys share one timestamp. */
 const ROLL_MS = 30;
+/** While a group is this close, the loop fine-waits instead of polling. */
+const FINE_WINDOW_MS = 300;
+/** Resolution of the fine wait while a group is imminent. */
+const FINE_TICK_MS = 8;
+/** Groups start sending this early, absorbing host injection time. */
+const LEAD_MS = 250;
+/** Smallest gap between two status-file writes during playback. */
+const PERSIST_MIN_MS = 2000;
+/** Backlog cap: groups fired while catching up; beyond it, re-anchor. */
+const MAX_CATCHUP = 8;
+/** Host touch frame quantum (phone_input.go touchFrame = 20 ms). */
+const FRAME_MS = 20;
+/**
+ * Frame-stream window: playback is compiled into 20 ms frames and
+ * streamed to the host in windows of this length, each a single
+ * touch() call carrying every key event inside the window.
+ */
+const WINDOW_MS = 250;
 
 // ---------------------------------------------------------------------------
 // Schemas (same hand-rolled pattern as the probe's extension).
@@ -104,6 +132,26 @@ const searchInputSchema: Schema<{ query: string; limit: number }> = {
           limit: { type: "integer" },
         },
         required: ["query", "limit"],
+        additionalProperties: false,
+      }),
+      output: () => ({ type: "string" }),
+    },
+  },
+};
+
+const moveInputSchema: Schema<{ from: number; to: number }> = {
+  "~standard": {
+    version: 1,
+    vendor: "sky-piano",
+    validate: (value) => ({ value: value as { from: number; to: number } }),
+    jsonSchema: {
+      input: () => ({
+        type: "object",
+        properties: {
+          from: { type: "integer" },
+          to: { type: "integer" },
+        },
+        required: ["from", "to"],
         additionalProperties: false,
       }),
       output: () => ({ type: "string" }),
@@ -447,12 +495,22 @@ const runService = async (signal: AbortSignal): Promise<void> => {
   let songStartAt = 0;
   let pausedSongPosMs = 0;
 
+  let lastPersistAt = 0;
   const persist = async () => {
     status.heartbeat = Date.now();
+    lastPersistAt = Date.now();
     try {
       await writeStatus(status);
     } catch {
       // A failed write must never kill the service loop.
+    }
+  };
+  // Playback-time status write, throttled: the page tolerates a
+  // couple of seconds of staleness, the timeline does not tolerate
+  // a disk write parked between two note groups.
+  const persistSoon = async () => {
+    if (Date.now() - lastPersistAt >= PERSIST_MIN_MS) {
+      await persist();
     }
   };
   await persist();
@@ -466,6 +524,8 @@ const runService = async (signal: AbortSignal): Promise<void> => {
     status.speed = settings.speed;
     groups = groupNotes(entry.notes);
     groupIdx = 0;
+    frames = buildFrames(groups);
+    frameIdx = 0;
     status.song = entry.name;
     status.queueIndex = index + 1;
     status.queueTotal = queue.length;
@@ -514,6 +574,159 @@ const runService = async (signal: AbortSignal): Promise<void> => {
     }
   };
 
+  // -----------------------------------------------------------------
+  // Dense-passage dispatch. The whole song is pre-compiled into
+  // 20 ms frames (the host's own quantum). A frame carries at most
+  // two presses (the host's per-call finger cap), reusing the
+  // finger whose key lifted earliest; presses run TAP_HOLD_MS and
+  // then lift. Playback streams the frames in WINDOW_MS windows:
+  // each window is ONE touch() call whose samples mark, per finger,
+  // every press and lift inside the window, so a window costs two
+  // HID round trips whether it holds one note or twenty. Windows
+  // are submitted ahead of their start so submission latency hides
+  // inside the previous window, and the host's 20 ms frames pace
+  // the events themselves - denser sheets cannot bunch up.
+  // -----------------------------------------------------------------
+  interface FramePress {
+    key: number;
+    liftAt: number;
+  }
+  interface Frame {
+    songMs: number;
+    presses: FramePress[];
+  }
+
+  const buildFrames = (songGroups: Group[]): Frame[] => {
+    const frames: Frame[] = [];
+    const fingerFreeAt = [0, 0];
+    const fingerKey = [-1, -1];
+    for (const group of songGroups) {
+      // A key re-struck while still held must lift first, or the
+      // game reads it as one long press: shift it one frame later.
+      let t = Math.round(group.t / FRAME_MS) * FRAME_MS;
+      for (const key of group.keys) {
+        for (let f = 0; f < 2; f++) {
+          if (fingerKey[f] === key && fingerFreeAt[f] > t) {
+            t = fingerFreeAt[f];
+          }
+        }
+      }
+      for (const key of group.keys) {
+        let f = fingerFreeAt[0] <= fingerFreeAt[1] ? 0 : 1;
+        if (fingerKey[f] === key && fingerFreeAt[f] > t) {
+          f = 1 - f;
+        }
+        const liftAt = t + TAP_HOLD_MS;
+        let frame = frames[frames.length - 1];
+        if (!frame || frame.songMs !== t) {
+          frame = { songMs: t, presses: [] };
+          frames.push(frame);
+        }
+        frame.presses.push({ key, liftAt });
+        fingerFreeAt[f] = liftAt;
+        fingerKey[f] = key;
+      }
+    }
+    return frames;
+  };
+
+  let frames: Frame[] = [];
+  let frameIdx = 0;
+
+  // Stream every window whose start is due (minus the lead). Each
+  // window is a single touch() call, awaited in submission order.
+  const streamWindows = async () => {
+    const activeCal = cal;
+    if (!activeCal || frames.length === 0) {
+      return;
+    }
+    const speed = status.speed;
+    while (frameIdx < frames.length) {
+      const windowStart = frames[frameIdx].songMs;
+      const windowStartWall = songStartAt + windowStart / speed;
+      if (Date.now() < windowStartWall - LEAD_MS) {
+        return;
+      }
+      const windowEnd = windowStart + WINDOW_MS;
+      interface FingerTrack {
+        key: number;
+        liftAt: number;
+        samples: [number, number, number][];
+        open: boolean;
+      }
+      const tracks: (FingerTrack | null)[] = [null, null];
+      let lastFrameMs = windowStart;
+      while (frameIdx < frames.length && frames[frameIdx].songMs < windowEnd) {
+        const frame = frames[frameIdx];
+        frameIdx += 1;
+        lastFrameMs = frame.songMs;
+        for (const press of frame.presses) {
+          const at = Math.round((frame.songMs - windowStart) / speed);
+          let f = -1;
+          for (let i = 0; i < 2; i++) {
+            const tr = tracks[i];
+            if (!tr || !tr.open || tr.liftAt <= frame.songMs) {
+              f = i;
+              break;
+            }
+          }
+          if (f < 0) {
+            f =
+              (tracks[0]?.liftAt ?? Infinity) <= (tracks[1]?.liftAt ?? Infinity)
+                ? 0
+                : 1;
+          }
+          let tr = tracks[f];
+          if (tr && tr.open && tr.key !== press.key) {
+            const [ox, oy] = keyPoint(activeCal, tr.key);
+            tr.samples.push([ox, oy, at]);
+            tr.open = false;
+          }
+          if (!tr) {
+            tr = {
+              key: press.key,
+              liftAt: press.liftAt,
+              samples: [],
+              open: false,
+            };
+            tracks[f] = tr;
+          }
+          const [x, y] = keyPoint(activeCal, press.key);
+          if (!tr.open || tr.key !== press.key) {
+            tr.samples.push([x, y, at]);
+            tr.key = press.key;
+            tr.open = true;
+          }
+          tr.liftAt = press.liftAt;
+        }
+        status.notesPlayed += frame.presses.length;
+      }
+      // Close out each finger at its last scheduled lift inside the
+      // streamed span (a press still held past the span is closed by
+      // the next window reusing that finger, or by its final lift).
+      const fingers: [number, number, number][][] = [];
+      for (const tr of tracks) {
+        if (!tr || tr.samples.length === 0) {
+          continue;
+        }
+        const [x, y] = keyPoint(activeCal, tr.key);
+        const liftWall = Math.round((tr.liftAt - windowStart) / speed);
+        const spanEnd = Math.round((lastFrameMs - windowStart) / speed);
+        const endAt = Math.max(tr.samples[tr.samples.length - 1][2], liftWall);
+        if (tr.open) {
+          tr.samples.push([x, y, Math.max(endAt, spanEnd)]);
+        }
+        if (tr.samples.length >= 2) {
+          fingers.push(tr.samples);
+        }
+      }
+      if (fingers.length > 0) {
+        await input.touch(fingers, { signal });
+        await persistSoon();
+      }
+    }
+  };
+
   while (!signal.aborted) {
     try {
       const command = await readCommand();
@@ -537,14 +750,26 @@ const runService = async (signal: AbortSignal): Promise<void> => {
           }
         } else if (command.cmd === "pause" && status.state === "playing") {
           pausedSongPosMs =
-            groupIdx < groups.length
-              ? groups[groupIdx].t
-              : groups.length > 0
-                ? groups[groups.length - 1].t
-                : 0;
+            frames.length > 0
+              ? frameIdx < frames.length
+                ? frames[frameIdx].songMs
+                : frames[frames.length - 1].songMs
+              : groupIdx < groups.length
+                ? groups[groupIdx].t
+                : groups.length > 0
+                  ? groups[groups.length - 1].t
+                  : 0;
           status.state = "paused";
         } else if (command.cmd === "resume" && status.state === "paused") {
           songStartAt = Date.now() + 300 - pausedSongPosMs / status.speed;
+          if (frames.length > 0) {
+            while (
+              frameIdx < frames.length &&
+              frames[frameIdx].songMs < pausedSongPosMs
+            ) {
+              frameIdx += 1;
+            }
+          }
           status.state = "playing";
         } else if (command.cmd === "next") {
           if (status.state === "playing" || status.state === "paused") {
@@ -568,17 +793,61 @@ const runService = async (signal: AbortSignal): Promise<void> => {
         await persist();
       }
 
-      if (status.state === "playing" && cal) {
+      if (status.state === "playing" && cal && frames.length > 0) {
+        await streamWindows();
+        if (frameIdx >= frames.length) {
+          const last = frames[frames.length - 1];
+          const tailEnds =
+            songStartAt + (last.songMs + TAP_HOLD_MS) / status.speed;
+          if (Date.now() >= tailEnds) {
+            if (queuePos + 1 < queue.length) {
+              queuePos += 1;
+              await startSong(queuePos);
+              await appendLog(
+                `${stamp()} 自动下一首：《${status.song}》（第 ${queuePos + 1}/${queue.length} 首）`,
+              );
+            } else {
+              await appendLog(`${stamp()} 队列播放完毕`);
+              await finishToIdle();
+            }
+            await persist();
+          }
+        }
+      } else if (status.state === "playing" && cal) {
         const due =
           groupIdx < groups.length
             ? songStartAt + groups[groupIdx].t / status.speed
             : Infinity;
-        if (Date.now() >= due) {
+        if (Date.now() >= due - LEAD_MS) {
           const group = groups[groupIdx];
           groupIdx += 1;
           status.notesPlayed += group.keys.length;
           await fireGroup(group);
-          await persist();
+          await persistSoon();
+          // Catch-up: fire every group that came due while this one
+          // was being sent, back to back with no polling gap. If the
+          // backlog is absurd (long host stall), re-anchor the
+          // remaining timeline to now instead of machine-gunning
+          // dozens of stale groups at the game.
+          let burst = 0;
+          while (
+            status.state === "playing" &&
+            groupIdx < groups.length &&
+            Date.now() >=
+              songStartAt + groups[groupIdx].t / status.speed - LEAD_MS
+          ) {
+            burst += 1;
+            if (burst > MAX_CATCHUP) {
+              songStartAt =
+                Date.now() - groups[groupIdx].t / status.speed + LEAD_MS;
+              break;
+            }
+            const late = groups[groupIdx];
+            groupIdx += 1;
+            status.notesPlayed += late.keys.length;
+            await fireGroup(late);
+          }
+          await persistSoon();
         } else if (groupIdx >= groups.length && groups.length > 0) {
           // Song finished: advance the queue or go idle.
           if (queuePos + 1 < queue.length) {
@@ -597,7 +866,27 @@ const runService = async (signal: AbortSignal): Promise<void> => {
     } catch {
       // Transient device/file errors must not kill the loop either.
     }
-    await sleep(POLL_MS, { signal }).catch(() => undefined);
+    // Adaptive wait: coarse poll while idle or between distant
+    // groups; a fine wait once the next group is close, so notes
+    // land on their timeline point instead of on the next tick.
+    let waitMs = POLL_MS;
+    if (status.state === "playing") {
+      const nextMs =
+        frames.length > 0 && frameIdx < frames.length
+          ? frames[frameIdx].songMs
+          : groupIdx < groups.length
+            ? groups[groupIdx].t
+            : null;
+      if (nextMs !== null) {
+        const untilDue = songStartAt + nextMs / status.speed - Date.now();
+        if (untilDue <= FINE_WINDOW_MS) {
+          waitMs = Math.max(1, Math.min(FINE_TICK_MS, untilDue - LEAD_MS));
+        }
+      } else if (frames.length > 0) {
+        waitMs = FINE_TICK_MS;
+      }
+    }
+    await sleep(waitMs, { signal }).catch(() => undefined);
     if (Date.now() - status.heartbeat > 5000) {
       await persist();
     }
@@ -854,6 +1143,27 @@ export default defineExtension({
         const queue = await readQueue();
         if (index >= 0 && index < queue.length) {
           queue.splice(index, 1);
+          await writeQueue(queue);
+        }
+        return queueViewOf();
+      },
+    }),
+
+    queuemove: defineAction({
+      title: "Move one song within the play queue",
+      input: moveInputSchema,
+      output: queueSchema,
+      run: async ({ from, to }) => {
+        const queue = await readQueue();
+        if (
+          from >= 0 &&
+          from < queue.length &&
+          to >= 0 &&
+          to < queue.length &&
+          from !== to
+        ) {
+          const [entry] = queue.splice(from, 1);
+          queue.splice(to, 0, entry);
           await writeQueue(queue);
         }
         return queueViewOf();
