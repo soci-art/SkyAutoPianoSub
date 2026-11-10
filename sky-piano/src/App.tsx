@@ -33,7 +33,7 @@ const strings: typeof locales.en = Object.assign(
 
 const piano = actions<typeof extension>();
 
-const VERSION = "0.2.2";
+const VERSION = "0.2.3";
 const LIST_LIMIT = 30;
 
 interface SongEntry {
@@ -150,7 +150,7 @@ export default function App() {
           : "没有在播的歌";
         const age =
           view.heartbeatAge === null
-            ? "服务无心跳"
+            ? "播放服务无响应"
             : `服务心跳 ${Math.round(view.heartbeatAge / 1000)} 秒前`;
         setPlayerLine(`${stateText(view.state)} · ${playing} · ${age}`);
         if (announce) {
@@ -227,7 +227,7 @@ export default function App() {
                 step("识别", async () => {
                   const result = await piano.recognize();
                   if (!result) {
-                    return "识别没有返回结果";
+                    return "识别失败，没有返回结果——先回游戏确认 15 个键完整显示在屏幕上，再回来重试。";
                   }
                   setPendingFit(result.fit);
                   return result.text;
@@ -383,7 +383,7 @@ export default function App() {
             </Section>
             <Section title="小圆点（游戏里控制）">
               <Text>
-                6. 系统设置 → 辅助功能 → 触控 → 辅助触控：打开小圆点，把「单点」绑到暂停/继续的快捷指令、「双点」绑下一首、「长按」绑停止（快捷指令里选本插件对应的动作）。
+                6. 先在「快捷指令」App 里建三个快捷指令：动作都选「运行 Swiplet 动作」，分别选光遇弹琴的暂停/继续、下一首、停止。再去系统设置 → 辅助功能 → 触控 → 辅助触控：打开小圆点，把「单点」绑暂停/继续、「轻点两下」绑下一首、「长按」绑停止。
               </Text>
               <Text>
                 7. 弹琴时把小圆点拖到屏幕角落，别压在琴键上。

@@ -59,7 +59,7 @@ import {
  * confirm-before-save gate, dual update checks over the mirrors.
  */
 
-const VERSION = "0.2.2";
+const VERSION = "0.2.3";
 const FEED_URL =
   "https://github.com/soci-art/Sky-Piano/releases/latest/download/swiplets.json";
 const FEED_MIRRORS = [

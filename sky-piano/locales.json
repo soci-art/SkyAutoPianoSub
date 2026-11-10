@@ -22,7 +22,7 @@
     "title": "Sky Piano",
     "tutorial": "Tutorial",
     "update": "Check for updates (GitHub)",
-    "version": "0.2.2"
+    "version": "0.2.3"
   },
   "zh-Hans": {
     "back": "返回",
@@ -37,11 +37,11 @@
     "file": "从本地文件导入",
     "importTitle": "导入曲谱",
     "library": "我的曲库",
-    "libraryEmpty": "还没导入过——用上面的剪贴板或文件导入。",
+    "libraryEmpty": "还没导入过——回主页面用剪贴板或本地文件导入。",
     "play": "开始播放",
     "player": "播放服务",
-    "queue": "播放队列",
-    "queueEmpty": "队列是空的——在上面两个曲库里点歌加入。",
+    "queue": "播放列表",
+    "queueEmpty": "播放列表是空的——回主页面，在内置曲库或我的曲库里点歌加入。",
     "speed": "变速",
     "status": "状态",
     "title": "光遇弹琴",
