@@ -13,7 +13,6 @@
     }
   },
   "workspaces": [
-    "sky-piano-probe",
     "sky-piano"
   ],
   "scripts": {
