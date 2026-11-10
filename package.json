@@ -2,10 +2,10 @@
   "name": "sky-piano-swiplets",
   "private": true,
   "source": {
-    "name": "Sky Piano",
+    "name": "SkyAutoPiano",
     "localizedNames": {
-      "zh-Hans": "光遇弹琴",
-      "zh-Hant": "光遇彈琴"
+      "zh-Hans": "SkyAutoPiano",
+      "zh-Hant": "SkyAutoPiano"
     },
     "icon": {
       "color": "purple",

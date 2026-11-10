@@ -19,10 +19,10 @@
     "queueEmpty": "Queue is empty - tap songs in either library to add them.",
     "speed": "Speed",
     "status": "Status",
-    "title": "Sky Piano",
+    "title": "SkyAutoPiano",
     "tutorial": "Tutorial",
     "update": "Check for updates (GitHub)",
-    "version": "0.2.3"
+    "version": "0.2.4"
   },
   "zh-Hans": {
     "back": "返回",
@@ -44,9 +44,9 @@
     "queueEmpty": "播放列表是空的——回主页面，在内置曲库或我的曲库里点歌加入。",
     "speed": "变速",
     "status": "状态",
-    "title": "光遇弹琴",
+    "title": "SkyAutoPiano",
     "tutorial": "使用教程",
     "update": "检测更新（GitHub）",
-    "version": "0.2.2"
+    "version": "0.2.4"
   }
 }
