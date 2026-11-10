@@ -33,7 +33,7 @@ const strings: typeof locales.en = Object.assign(
 
 const piano = actions<typeof extension>();
 
-const VERSION = "0.2.4";
+const VERSION = "0.2.5";
 const LIST_LIMIT = 30;
 
 interface SongEntry {
@@ -70,6 +70,7 @@ export default function App() {
   const [speed, setSpeedState] = useState(1);
   const [builtin, setBuiltin] = useState<SongEntry[]>([]);
   const [builtinTotal, setBuiltinTotal] = useState(0);
+  const [libTotal, setLibTotal] = useState(0);
   const [searched, setSearched] = useState("");
   const [nowPlaying, setNowPlaying] = useState("");
   const [queuePos, setQueuePos] = useState(0);
@@ -104,6 +105,9 @@ export default function App() {
           setSearched(query.trim());
           setBuiltin(list.entries);
           setBuiltinTotal(list.total);
+          if (list.libtotal) {
+            setLibTotal(list.libtotal);
+          }
         }
       })
       .catch(() => undefined);
@@ -300,7 +304,7 @@ export default function App() {
           <Section title={strings.library}>
             <NavigationLink value="builtinlib">
               <Text>
-                {strings.builtin}（{builtinTotal || 1623} 首）
+                {strings.builtin}（{libTotal || 1623} 首）
               </Text>
             </NavigationLink>
             <NavigationLink value="minelib">
@@ -510,7 +514,7 @@ export default function App() {
                 {({ item: song, index }) => (
                   <SwipeActions>
                     <Text>
-                      {index + 1}. 《{song.name}》 {song.meta}
+                      {index + 1}. 《{song.name}》 {song.meta}  ≡
                       {nowPlaying && queuePos === index + 1 ? " · 播放中" : ""}
                     </Text>
                     <SwipeActions.Actions edge="trailing">

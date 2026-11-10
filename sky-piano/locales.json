@@ -22,7 +22,7 @@
     "title": "SkyAutoPiano",
     "tutorial": "Tutorial",
     "update": "Check for updates (GitHub)",
-    "version": "0.2.4"
+    "version": "0.2.5"
   },
   "zh-Hans": {
     "back": "返回",
@@ -47,6 +47,6 @@
     "title": "SkyAutoPiano",
     "tutorial": "使用教程",
     "update": "检测更新（GitHub）",
-    "version": "0.2.4"
+    "version": "0.2.5"
   }
 }

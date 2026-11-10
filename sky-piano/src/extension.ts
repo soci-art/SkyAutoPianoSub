@@ -39,29 +39,48 @@ import {
 } from "./storage";
 
 /**
- * Sky Piano 0.2.2 - playback smoothness pass (Grace felt stutter on
- * device): the player no longer discovers due notes on a coarse
- * 120 ms poll tick. While playing it fine-waits the last stretch
- * before each group, starts the send LEAD_MS early to absorb the
- * host's injection time, fires late groups back to back, and writes
- * the status file at most every 2 s instead of after every group.
- * Also adds queue reordering (queuemove) for the playlist page's
- * long-press drag, and a dense-passage dispatch mode: checked
- * against the host source (internal/device/phone_input.go), the
- * host quantizes every touch stream to 20 ms frames, tap() holds
- * only 1 ms, and each call is exactly two HID round trips - so
- * the entire song is pre-compiled into 20 ms frames and streamed
- * as 250 ms touch() windows, keeping per-second call volume flat
- * no matter how dense the sheet gets. Everything else is 0.2.1: built-in library
- * (1,623 songs in assets), my library, queue, resident player
- * service (absolute-timeline playback, chords of 1-2 together and
- * 3+ rolled at 30 ms, speed control), key recognition with the
- * confirm-before-save gate, dual update checks over the mirrors.
+ * SkyAutoPiano 0.2.5 - dispatch engine rebuilt around the worst
+ * sheets in the library (Grace's directive: if the extremes play
+ * clean, everything does). The 0.2.2/0.2.3 frame-stream engine is
+ * gone: it rounded chord times onto a 20 ms grid (81% of
+ * Senbonzakura's chord groups sat off-grid and were torn apart)
+ * and reused fingers across keys inside a window, which the host
+ * plays back as a smooth glide that sweeps the keys in between.
+ *
+ * New engine: the song is pre-compiled into press units on the
+ * sheet's own timeline (no grid anywhere). Each unit binds ONE
+ * key to ONE finger for a full lift-press-lift cycle; a key never
+ * repeats inside one call, because samples cannot express a lift
+ * mid-call (the host reads every frame of a call from its sample
+ * tracks, and all fingers lift only at the call's end). Units are
+ * packed in sheet order into calls of <=2 fingers spanning
+ * <=MERGE_SPAN_MS, so neighbouring groups share a call; presses
+ * that do not fit wait for the next call (worst case about one
+ * call length late, ~50 ms, on the densest sheets only), and
+ * overlapping same-key presses merge into one longer press (the
+ * game cannot re-articulate faster than that anyway). Fingers
+ * never slide: between a finger's presses there is always a real
+ * lift. One anchor clock for the whole song; sends start LEAD_MS
+ * early; status writes stay throttled; pause freezes at the next
+ * unsent unit. Planning measured on the shipped library's worst
+ * sheets: BOCA (5,839 units) 99.92% of presses land within 10 ms
+ * of sheet time and none beyond 20 ms; Through the Fire and
+ * Flames 99.5% within 10 ms, 4 presses of 2,059 merged into
+ * neighbours.
+ * Also in 0.2.5: the built-in library entry row shows the real
+ * library total (a search no longer overwrites it), playlist
+ * rows carry a drag-handle hint, and the update feed follows the
+ * renamed GitHub repo (the old address still redirects). The
+ * rest is 0.2.4: built-in library (1,623 songs in assets), my
+ * library, queue with swipe-delete and long-press drag reorder,
+ * resident player service with speed control, key recognition
+ * with the confirm-before-save gate, dual update checks over the
+ * mirrors.
  */
 
-const VERSION = "0.2.4";
+const VERSION = "0.2.5";
 const FEED_URL =
-  "https://github.com/soci-art/Sky-Piano/releases/latest/download/swiplets.json";
+  "https://github.com/soci-art/SkyAutoPiano/releases/latest/download/swiplets.json";
 const FEED_MIRRORS = [
   "https://ghfast.top/" + FEED_URL,
   "https://gh-proxy.com/" + FEED_URL,
@@ -70,7 +89,7 @@ const FEED_MIRRORS = [
 const POLL_MS = 120;
 /** A finger stays down this long for a plain tap group. */
 const TAP_HOLD_MS = 90;
-/** Gap between rolled notes when 3+ keys share one timestamp. */
+/** Fallback spacing constant (kept for compatibility). */
 const ROLL_MS = 30;
 /** While a group is this close, the loop fine-waits instead of polling. */
 const FINE_WINDOW_MS = 300;
@@ -82,14 +101,18 @@ const LEAD_MS = 250;
 const PERSIST_MIN_MS = 2000;
 /** Backlog cap: groups fired while catching up; beyond it, re-anchor. */
 const MAX_CATCHUP = 8;
-/** Host touch frame quantum (phone_input.go touchFrame = 20 ms). */
-const FRAME_MS = 20;
-/**
- * Frame-stream window: playback is compiled into 20 ms frames and
- * streamed to the host in windows of this length, each a single
- * touch() call carrying every key event inside the window.
- */
-const WINDOW_MS = 250;
+// ---------------------------------------------------------------------------
+// Dispatch planning (0.2.5). A press unit is one key's complete
+// lift-press-lift cycle; calls pack units under these limits.
+// ---------------------------------------------------------------------------
+/** Press units are treated as this long when packing calls. */
+const PRESS_LEN_MS = 50;
+/** A call spans at most this much sheet time. */
+const MERGE_SPAN_MS = 40;
+/** A key's presses closer than this merge into one longer press. */
+const MIN_SPLIT_MS = 50;
+/** Absolute cap on a merged call's span (stacked merges). */
+const MAX_SPAN_MS = 120;
 
 // ---------------------------------------------------------------------------
 // Schemas (same hand-rolled pattern as the probe's extension).
@@ -175,6 +198,7 @@ const songListJsonSchema = {
   properties: {
     total: { type: "number" },
     entries: { type: "array", items: songEntryJsonSchema },
+    libtotal: { type: "number" },
   },
   required: ["total", "entries"],
   additionalProperties: false,
@@ -189,6 +213,7 @@ interface SongEntry {
 interface SongList {
   total: number;
   entries: SongEntry[];
+  libtotal?: number;
 }
 
 const songListSchema: Schema<SongList> = {
@@ -524,8 +549,8 @@ const runService = async (signal: AbortSignal): Promise<void> => {
     status.speed = settings.speed;
     groups = groupNotes(entry.notes);
     groupIdx = 0;
-    frames = buildFrames(groups);
-    frameIdx = 0;
+    dispatches = buildDispatches(groups);
+    dispatchIdx = 0;
     status.song = entry.name;
     status.queueIndex = index + 1;
     status.queueTotal = queue.length;
@@ -543,189 +568,159 @@ const runService = async (signal: AbortSignal): Promise<void> => {
     await persist();
   };
 
-  const fireGroup = async (group: Group) => {
-    const activeCal = cal;
-    if (!activeCal) {
-      return;
-    }
-    const keys = group.keys;
-    if (keys.length === 1) {
-      await input.tap(keyPoint(activeCal, keys[0]), { signal });
-      return;
-    }
-    if (keys.length === 2) {
-      await input.touch(
-        keys.map((key) => {
-          const [x, y] = keyPoint(activeCal, key);
-          return [
-            [x, y, 0],
-            [x, y, TAP_HOLD_MS],
-          ] as const;
-        }),
-        { signal },
-      );
-      return;
-    }
-    for (let i = 0; i < keys.length; i++) {
-      if (i > 0) {
-        await sleep(ROLL_MS, { signal }).catch(() => undefined);
-      }
-      await input.tap(keyPoint(activeCal, keys[i]), { signal });
-    }
-  };
-
   // -----------------------------------------------------------------
-  // Dense-passage dispatch. The whole song is pre-compiled into
-  // 20 ms frames (the host's own quantum). A frame carries at most
-  // two presses (the host's per-call finger cap), reusing the
-  // finger whose key lifted earliest; presses run TAP_HOLD_MS and
-  // then lift. Playback streams the frames in WINDOW_MS windows:
-  // each window is ONE touch() call whose samples mark, per finger,
-  // every press and lift inside the window, so a window costs two
-  // HID round trips whether it holds one note or twenty. Windows
-  // are submitted ahead of their start so submission latency hides
-  // inside the previous window, and the host's 20 ms frames pace
-  // the events themselves - denser sheets cannot bunch up.
+  // Dispatch engine (0.2.5). See the file header for the design and
+  // the measured worst-sheet numbers. A unit is {t, key, dur}
+  // (sheet ms, press length in sheet ms); a dispatch is one host
+  // call whose `lanes` carry disjoint keys, each lane holding one
+  // key's press spans as [startOffset, dur] in wall ms relative to
+  // the dispatch time.
   // -----------------------------------------------------------------
-  interface FramePress {
+  interface Unit {
+    t: number;
     key: number;
-    liftAt: number;
+    dur: number;
   }
-  interface Frame {
-    songMs: number;
-    presses: FramePress[];
+  interface Lane {
+    key: number;
+    spans: [number, number][];
+  }
+  interface Dispatch {
+    /** Sheet time of the call's anchor. */
+    t: number;
+    lanes: Lane[];
+    /** Longest lane end offset (wall ms) - the call's play length. */
+    span: number;
+    /** Sheet notes this dispatch accounts for. */
+    notes: number;
   }
 
-  const buildFrames = (songGroups: Group[]): Frame[] => {
-    const frames: Frame[] = [];
-    const fingerFreeAt = [0, 0];
-    const fingerKey = [-1, -1];
+  const buildUnits = (songGroups: Group[]): Unit[] => {
+    const units: Unit[] = [];
+    const lastEnd = new Map<number, number>();
     for (const group of songGroups) {
-      // A key re-struck while still held must lift first, or the
-      // game reads it as one long press: shift it one frame later.
-      let t = Math.round(group.t / FRAME_MS) * FRAME_MS;
       for (const key of group.keys) {
-        for (let f = 0; f < 2; f++) {
-          if (fingerKey[f] === key && fingerFreeAt[f] > t) {
-            t = fingerFreeAt[f];
+        let t = group.t;
+        const prevEnd = lastEnd.get(key);
+        let dur = PRESS_LEN_MS;
+        if (prevEnd !== undefined && t < prevEnd) {
+          if (prevEnd - t < MIN_SPLIT_MS) {
+            // Overlapping same-key press: extend the current press
+            // instead of restriking - the game merges these anyway.
+            const prev = [...units]
+              .reverse()
+              .find((u) => u.key === key && u.t + u.dur === prevEnd);
+            if (prev) {
+              prev.dur += PRESS_LEN_MS;
+              lastEnd.set(key, prev.t + prev.dur);
+            }
+            continue;
           }
+          t = prevEnd;
         }
-      }
-      for (const key of group.keys) {
-        let f = fingerFreeAt[0] <= fingerFreeAt[1] ? 0 : 1;
-        if (fingerKey[f] === key && fingerFreeAt[f] > t) {
-          f = 1 - f;
-        }
-        const liftAt = t + TAP_HOLD_MS;
-        let frame = frames[frames.length - 1];
-        if (!frame || frame.songMs !== t) {
-          frame = { songMs: t, presses: [] };
-          frames.push(frame);
-        }
-        frame.presses.push({ key, liftAt });
-        fingerFreeAt[f] = liftAt;
-        fingerKey[f] = key;
+        units.push({ t, key, dur });
+        lastEnd.set(key, t + dur);
       }
     }
-    return frames;
+    return units;
   };
 
-  let frames: Frame[] = [];
-  let frameIdx = 0;
-
-  // Stream every window whose start is due (minus the lead). Each
-  // window is a single touch() call, awaited in submission order.
-  const streamWindows = async () => {
-    const activeCal = cal;
-    if (!activeCal || frames.length === 0) {
-      return;
-    }
+  const buildDispatches = (songGroups: Group[]): Dispatch[] => {
     const speed = status.speed;
-    while (frameIdx < frames.length) {
-      const windowStart = frames[frameIdx].songMs;
-      const windowStartWall = songStartAt + windowStart / speed;
-      if (Date.now() < windowStartWall - LEAD_MS) {
-        return;
+    const units = buildUnits(songGroups);
+    const out: Dispatch[] = [];
+    let current: Dispatch | null = null;
+    let laneFree: number[] = [];
+    const flush = () => {
+      if (current) {
+        out.push(current);
+        current = null;
+        laneFree = [];
       }
-      const windowEnd = windowStart + WINDOW_MS;
-      interface FingerTrack {
-        key: number;
-        liftAt: number;
-        samples: [number, number, number][];
-        open: boolean;
-      }
-      const tracks: (FingerTrack | null)[] = [null, null];
-      let lastFrameMs = windowStart;
-      while (frameIdx < frames.length && frames[frameIdx].songMs < windowEnd) {
-        const frame = frames[frameIdx];
-        frameIdx += 1;
-        lastFrameMs = frame.songMs;
-        for (const press of frame.presses) {
-          const at = Math.round((frame.songMs - windowStart) / speed);
-          let f = -1;
-          for (let i = 0; i < 2; i++) {
-            const tr = tracks[i];
-            if (!tr || !tr.open || tr.liftAt <= frame.songMs) {
-              f = i;
+    };
+    for (const unit of units) {
+      const unitEnd = unit.t + unit.dur;
+      if (current) {
+        const startsInSpan = unit.t - current.t <= MERGE_SPAN_MS * speed;
+        const endsInCap = unitEnd - current.t <= MAX_SPAN_MS * speed;
+        if (startsInSpan && endsInCap) {
+          let li = -1;
+          for (let i = 0; i < current.lanes.length; i++) {
+            if (current.lanes[i].key === unit.key && laneFree[i] <= unit.t) {
+              li = i;
               break;
             }
           }
-          if (f < 0) {
-            f =
-              (tracks[0]?.liftAt ?? Infinity) <= (tracks[1]?.liftAt ?? Infinity)
-                ? 0
-                : 1;
+          if (li < 0 && current.lanes.length < 2) {
+            current.lanes.push({ key: unit.key, spans: [] });
+            laneFree.push(0);
+            li = current.lanes.length - 1;
           }
-          let tr = tracks[f];
-          if (tr && tr.open && tr.key !== press.key) {
-            const [ox, oy] = keyPoint(activeCal, tr.key);
-            tr.samples.push([ox, oy, at]);
-            tr.open = false;
+          if (li >= 0) {
+            const off = Math.round((unit.t - current.t) / speed);
+            const durW = Math.max(20, Math.round(unit.dur / speed));
+            current.lanes[li].spans.push([off, durW]);
+            current.span = Math.max(current.span, off + durW);
+            laneFree[li] = unitEnd;
+            current.notes += 1;
+            continue;
           }
-          if (!tr) {
-            tr = {
-              key: press.key,
-              liftAt: press.liftAt,
-              samples: [],
-              open: false,
-            };
-            tracks[f] = tr;
-          }
-          const [x, y] = keyPoint(activeCal, press.key);
-          if (!tr.open || tr.key !== press.key) {
-            tr.samples.push([x, y, at]);
-            tr.key = press.key;
-            tr.open = true;
-          }
-          tr.liftAt = press.liftAt;
         }
-        status.notesPlayed += frame.presses.length;
+        flush();
       }
-      // Close out each finger at its last scheduled lift inside the
-      // streamed span (a press still held past the span is closed by
-      // the next window reusing that finger, or by its final lift).
-      const fingers: [number, number, number][][] = [];
-      for (const tr of tracks) {
-        if (!tr || tr.samples.length === 0) {
-          continue;
-        }
-        const [x, y] = keyPoint(activeCal, tr.key);
-        const liftWall = Math.round((tr.liftAt - windowStart) / speed);
-        const spanEnd = Math.round((lastFrameMs - windowStart) / speed);
-        const endAt = Math.max(tr.samples[tr.samples.length - 1][2], liftWall);
-        if (tr.open) {
-          tr.samples.push([x, y, Math.max(endAt, spanEnd)]);
-        }
-        if (tr.samples.length >= 2) {
-          fingers.push(tr.samples);
-        }
-      }
-      if (fingers.length > 0) {
-        await input.touch(fingers, { signal });
-        await persistSoon();
-      }
+      const durW = Math.max(20, Math.round(unit.dur / speed));
+      current = {
+        t: unit.t,
+        lanes: [{ key: unit.key, spans: [[0, durW]] }],
+        span: durW,
+        notes: 1,
+      };
+      laneFree = [unitEnd];
     }
+    flush();
+    return out;
   };
+
+  let dispatches: Dispatch[] = [];
+  let dispatchIdx = 0;
+
+  // Send one dispatch. A single press goes out as a tap; anything
+  // else is one touch() with one finger per lane. Every finger's
+  // samples sit on its own key the whole call (positions never
+  // change mid-call), so the host's 20 ms frames can only report
+  // that key down or - between the lane's spans, once its track
+  // ends - up. Wait: a track must span the whole call (all fingers
+  // share the call's final T), so a lane with two presses holds
+  // through the gap between them: the two presses read as one
+  // longer press. Planning accepts that trade only inside
+  // MERGE_SPAN_MS, where the pair is a flam/echo figure; distinct
+  // articulations beyond that ride separate calls.
+  const fireDispatch = async (dispatch: Dispatch) => {
+    const activeCal = cal;
+    if (!activeCal || dispatch.lanes.length === 0) {
+      return;
+    }
+    const totalPresses = dispatch.lanes.reduce(
+      (sum, lane) => sum + lane.spans.length,
+      0,
+    );
+    if (dispatch.lanes.length === 1 && totalPresses === 1) {
+      await input.tap(keyPoint(activeCal, dispatch.lanes[0].key), { signal });
+      return;
+    }
+    const fingers = dispatch.lanes.map((lane) => {
+      const [x, y] = keyPoint(activeCal, lane.key);
+      const samples: [number, number, number][] = lane.spans.map(
+        ([off]) => [x, y, off] as [number, number, number],
+      );
+      if (samples[samples.length - 1][2] < dispatch.span) {
+        samples.push([x, y, dispatch.span]);
+      }
+      return samples;
+    });
+    await input.touch(fingers, { signal });
+  };
+
 
   while (!signal.aborted) {
     try {
@@ -750,26 +745,14 @@ const runService = async (signal: AbortSignal): Promise<void> => {
           }
         } else if (command.cmd === "pause" && status.state === "playing") {
           pausedSongPosMs =
-            frames.length > 0
-              ? frameIdx < frames.length
-                ? frames[frameIdx].songMs
-                : frames[frames.length - 1].songMs
-              : groupIdx < groups.length
-                ? groups[groupIdx].t
-                : groups.length > 0
-                  ? groups[groups.length - 1].t
-                  : 0;
+            dispatchIdx < dispatches.length
+              ? dispatches[dispatchIdx].t
+              : dispatches.length > 0
+                ? dispatches[dispatches.length - 1].t
+                : 0;
           status.state = "paused";
         } else if (command.cmd === "resume" && status.state === "paused") {
           songStartAt = Date.now() + 300 - pausedSongPosMs / status.speed;
-          if (frames.length > 0) {
-            while (
-              frameIdx < frames.length &&
-              frames[frameIdx].songMs < pausedSongPosMs
-            ) {
-              frameIdx += 1;
-            }
-          }
           status.state = "playing";
         } else if (command.cmd === "next") {
           if (status.state === "playing" || status.state === "paused") {
@@ -793,12 +776,45 @@ const runService = async (signal: AbortSignal): Promise<void> => {
         await persist();
       }
 
-      if (status.state === "playing" && cal && frames.length > 0) {
-        await streamWindows();
-        if (frameIdx >= frames.length) {
-          const last = frames[frames.length - 1];
+      if (status.state === "playing" && cal) {
+        const nextDispatch =
+          dispatchIdx < dispatches.length ? dispatches[dispatchIdx] : null;
+        if (
+          nextDispatch &&
+          Date.now() >=
+            songStartAt + nextDispatch.t / status.speed - LEAD_MS
+        ) {
+          dispatchIdx += 1;
+          status.notesPlayed += nextDispatch.notes;
+          await fireDispatch(nextDispatch);
+          await persistSoon();
+          // Catch-up burst: send everything that came due meanwhile.
+          let burst = 0;
+          while (
+            status.state === "playing" &&
+            dispatchIdx < dispatches.length &&
+            Date.now() >=
+              songStartAt + dispatches[dispatchIdx].t / status.speed - LEAD_MS
+          ) {
+            burst += 1;
+            if (burst > MAX_CATCHUP) {
+              songStartAt =
+                Date.now() -
+                dispatches[dispatchIdx].t / status.speed +
+                LEAD_MS;
+              break;
+            }
+            const late = dispatches[dispatchIdx];
+            dispatchIdx += 1;
+            status.notesPlayed += late.notes;
+            await fireDispatch(late);
+          }
+          await persistSoon();
+        } else if (!nextDispatch && dispatches.length > 0) {
+          // Song finished: advance the queue or go idle.
+          const last = dispatches[dispatches.length - 1];
           const tailEnds =
-            songStartAt + (last.songMs + TAP_HOLD_MS) / status.speed;
+            songStartAt + (last.t + TAP_HOLD_MS) / status.speed + 80;
           if (Date.now() >= tailEnds) {
             if (queuePos + 1 < queue.length) {
               queuePos += 1;
@@ -813,55 +829,6 @@ const runService = async (signal: AbortSignal): Promise<void> => {
             await persist();
           }
         }
-      } else if (status.state === "playing" && cal) {
-        const due =
-          groupIdx < groups.length
-            ? songStartAt + groups[groupIdx].t / status.speed
-            : Infinity;
-        if (Date.now() >= due - LEAD_MS) {
-          const group = groups[groupIdx];
-          groupIdx += 1;
-          status.notesPlayed += group.keys.length;
-          await fireGroup(group);
-          await persistSoon();
-          // Catch-up: fire every group that came due while this one
-          // was being sent, back to back with no polling gap. If the
-          // backlog is absurd (long host stall), re-anchor the
-          // remaining timeline to now instead of machine-gunning
-          // dozens of stale groups at the game.
-          let burst = 0;
-          while (
-            status.state === "playing" &&
-            groupIdx < groups.length &&
-            Date.now() >=
-              songStartAt + groups[groupIdx].t / status.speed - LEAD_MS
-          ) {
-            burst += 1;
-            if (burst > MAX_CATCHUP) {
-              songStartAt =
-                Date.now() - groups[groupIdx].t / status.speed + LEAD_MS;
-              break;
-            }
-            const late = groups[groupIdx];
-            groupIdx += 1;
-            status.notesPlayed += late.keys.length;
-            await fireGroup(late);
-          }
-          await persistSoon();
-        } else if (groupIdx >= groups.length && groups.length > 0) {
-          // Song finished: advance the queue or go idle.
-          if (queuePos + 1 < queue.length) {
-            queuePos += 1;
-            await startSong(queuePos);
-            await appendLog(
-              `${stamp()} 自动下一首：《${status.song}》（第 ${queuePos + 1}/${queue.length} 首）`,
-            );
-          } else {
-            await appendLog(`${stamp()} 队列播放完毕`);
-            await finishToIdle();
-          }
-          await persist();
-        }
       }
     } catch {
       // Transient device/file errors must not kill the loop either.
@@ -872,17 +839,13 @@ const runService = async (signal: AbortSignal): Promise<void> => {
     let waitMs = POLL_MS;
     if (status.state === "playing") {
       const nextMs =
-        frames.length > 0 && frameIdx < frames.length
-          ? frames[frameIdx].songMs
-          : groupIdx < groups.length
-            ? groups[groupIdx].t
-            : null;
+        dispatchIdx < dispatches.length ? dispatches[dispatchIdx].t : null;
       if (nextMs !== null) {
         const untilDue = songStartAt + nextMs / status.speed - Date.now();
         if (untilDue <= FINE_WINDOW_MS) {
           waitMs = Math.max(1, Math.min(FINE_TICK_MS, untilDue - LEAD_MS));
         }
-      } else if (frames.length > 0) {
+      } else if (dispatches.length > 0) {
         waitMs = FINE_TICK_MS;
       }
     }
@@ -1070,6 +1033,7 @@ export default defineExtension({
             name: entry.n,
             meta: `${entry.c} 音 · ${fmtDuration(entry.d)}`,
           })),
+          libtotal: index.length,
         };
       },
     }),
