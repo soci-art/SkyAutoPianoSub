@@ -1,6 +1,7 @@
 import {
   Button,
   Host,
+  LabeledContent,
   List,
   ListForEach,
   NavigationDestination,
@@ -33,7 +34,7 @@ const strings: typeof locales.en = Object.assign(
 
 const piano = actions<typeof extension>();
 
-const VERSION = "0.2.7";
+const VERSION = "0.2.8";
 const LIST_LIMIT = 30;
 
 interface SongEntry {
@@ -77,6 +78,7 @@ export default function App() {
   const [mine, setMine] = useState<SongEntry[]>([]);
   const [mineTotal, setMineTotal] = useState(0);
   const [queue, setQueue] = useState<QueueRow[]>([]);
+  const [queueMode, setQueueMode] = useState("normal");
   const builtinSearch = useNativeState("");
   const mySearch = useNativeState("");
   const timer = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -131,6 +133,7 @@ export default function App() {
       .then((view) => {
         if (view) {
           setQueue(view.entries);
+          setQueueMode(view.mode ?? "normal");
         }
       })
       .catch(() => undefined);
@@ -312,26 +315,30 @@ export default function App() {
                 {strings.library}（{mineTotal} 首）
               </Text>
             </NavigationLink>
+            <Button
+              label={strings.shuffle}
+              onPress={() =>
+                step("随机播放", async () => {
+                  const message = await piano.shuffleplay();
+                  loadQueue();
+                  refreshStatus(false);
+                  return message ?? "";
+                })
+              }
+            />
           </Section>
 
           <Section title="播放">
             <NavigationLink value="queuepage">
               <Text>
-                播放列表（{queue.length} 首
-                {nowPlaying ? ` · 播放中：《${nowPlaying}》` : ""}）
+                {queueMode === "shuffle"
+                  ? `播放列表（随机列表${nowPlaying ? ` · 播放中：《${nowPlaying}》` : ""}）`
+                  : `播放列表（${queue.length} 首${nowPlaying ? ` · 播放中：《${nowPlaying}》` : ""}）`}
               </Text>
             </NavigationLink>
             <Button
               label={strings.play}
               onPress={() => step("播放", () => piano.play())}
-            />
-            <Button
-              label="暂停 / 继续"
-              onPress={() => step("暂停/继续", () => piano.pauseresume())}
-            />
-            <Button
-              label="下一首"
-              onPress={() => step("下一首", () => piano.next())}
             />
             <Button
               label="停止"
@@ -482,7 +489,13 @@ export default function App() {
 
         <NavigationDestination value="queuepage">
           <List modifiers={[navigationTitle("播放列表")]}>
-            <Section title={`共 ${queue.length} 首 · 按顺序播放 · 左划删除 · 长按拖动排序`}>
+            <Section
+              title={
+                queueMode === "shuffle"
+                  ? "随机列表 · 左划删除 · 长按拖动排序"
+                  : `共 ${queue.length} 首 · 按顺序播放 · 左划删除 · 长按拖动排序`
+              }
+            >
               {queue.length === 0 ? <Text>{strings.queueEmpty}</Text> : null}
               <ListForEach
                 data={queue}
@@ -506,6 +519,7 @@ export default function App() {
                     .then((view) => {
                       if (view) {
                         setQueue(view.entries);
+                        setQueueMode(view.mode ?? "normal");
                       }
                     })
                     .catch(() => undefined);
@@ -513,10 +527,11 @@ export default function App() {
               >
                 {({ item: song, index }) => (
                   <SwipeActions>
-                    <Text>
-                      {index + 1}. 《{song.name}》 {song.meta}  ≡
-                      {nowPlaying && queuePos === index + 1 ? " · 播放中" : ""}
-                    </Text>
+                    <LabeledContent
+                      label={`${index + 1}. 《${song.name}》 ${song.meta}${nowPlaying && queuePos === index + 1 ? " · 播放中" : ""}`}
+                    >
+                      <Text>≡</Text>
+                    </LabeledContent>
                     <SwipeActions.Actions edge="trailing">
                       <Button
                         label="删除"
@@ -525,6 +540,7 @@ export default function App() {
                             const view = await piano.queueremove(index);
                             if (view) {
                               setQueue(view.entries);
+                              setQueueMode(view.mode ?? "normal");
                             }
                             return `已从队列删除《${song.name}》`;
                           })
@@ -543,6 +559,7 @@ export default function App() {
                     const view = await piano.queueclear();
                     if (view) {
                       setQueue(view.entries);
+                      setQueueMode(view.mode ?? "normal");
                     }
                     return "队列已清空";
                   })

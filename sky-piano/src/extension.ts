@@ -24,12 +24,14 @@ import {
   readCommand,
   readMySongs,
   readQueue,
+  readQueueMode,
   readSettings,
   readStatus,
   writeCalibration,
   writeCommand,
   writeMySongs,
   writeQueue,
+  writeQueueMode,
   writeSettings,
   writeStatus,
   type LibraryEntry,
@@ -39,6 +41,21 @@ import {
 } from "./storage";
 
 /**
+ * SkyAutoPiano 0.2.8 - the UI trio Grace locked on 2026-11-10
+ * 23:20. (1) The page's transport section keeps only Start and
+ * Stop; Pause/Resume and Next leave the page (their actions stay
+ * for the AssistiveTouch shortcuts). (2) Playlist rows render
+ * through LabeledContent - the official ad-skipper's own
+ * label-left/value-right row - so the drag handle sits at the
+ * row's right edge instead of trailing the title. (3) Shuffle
+ * play: one tap shuffles the whole library (built-in + mine)
+ * into the queue and starts playing; every tap reshuffles.
+ * Shuffle entries are references (bid/mid + noteCount), resolved
+ * to notes by the service at song start, so a 1,600-song queue
+ * file stays tiny. queueview carries the queue mode and the page
+ * shows a shuffle queue as a random list (no count). The player
+ * engine is byte-identical to 0.2.6/0.2.7.
+ *
  * SkyAutoPiano 0.2.6 - smoothness release (Grace's directive:
  * playing quality first, zero tolerance for stutter). The 0.2.5
  * planner is untouched - press units on the sheet's own timeline,
@@ -71,7 +88,7 @@ import {
  * confirm-before-save gate, dual update checks over the mirrors.
  */
 
-const VERSION = "0.2.7";
+const VERSION = "0.2.8";
 const FEED_URL =
   "https://github.com/soci-art/SkyAutoPianoSub/releases/latest/download/swiplets.json";
 const FEED_MIRRORS = [
@@ -247,6 +264,7 @@ const queueJsonSchema = {
     },
     state: { type: "string" },
     song: { type: "string" },
+    mode: { type: "string" },
   },
   required: ["entries", "song", "state"],
   additionalProperties: false,
@@ -256,6 +274,7 @@ interface QueueView {
   entries: { name: string; meta: string }[];
   state: string;
   song: string;
+  mode: string;
 }
 
 const queueSchema: Schema<QueueView> = {
@@ -803,6 +822,17 @@ const runService = async (signal: AbortSignal): Promise<void> => {
         status.lastCmd = `${command.cmd}#${command.seq}`;
         if (command.cmd === "play" && status.state === "idle") {
           queue = await readQueue();
+          // Shuffle queues store references, not notes: resolve
+          // them here, once, so startSong and the engine below
+          // only ever see inline notes.
+          for (const entry of queue) {
+            if (entry.notes.length === 0 && entry.bid !== undefined) {
+              entry.notes = await readBuiltinNotes(entry.bid);
+            } else if (entry.notes.length === 0 && entry.mid) {
+              const mine = await readMySongs();
+              entry.notes = mine.find((m) => m.id === entry.mid)?.notes ?? [];
+            }
+          }
           queuePos = 0;
           if (queue.length === 0) {
             await appendLog(`${stamp()} 开始播放：队列是空的`);
@@ -1007,10 +1037,11 @@ const queueViewOf = async (): Promise<QueueView> => {
   return {
     entries: queue.map((entry) => ({
       name: entry.name,
-      meta: `${entry.notes.length / 2} 音`,
+      meta: `${(entry.noteCount ?? entry.notes.length / 2)} 音`,
     })),
     state: status?.state ?? "idle",
     song: status?.song ?? "",
+    mode: await readQueueMode(),
   };
 };
 
@@ -1165,6 +1196,7 @@ export default defineExtension({
           }
           queue.push({ name: entry.n, source: "builtin", notes });
           await writeQueue(queue);
+          await writeQueueMode("normal");
           return `已加入队列：《${entry.n}》（队列共 ${queue.length} 首）`;
         }
         const mine = await readMySongs();
@@ -1174,6 +1206,7 @@ export default defineExtension({
         }
         queue.push({ name: song.name, source: "mine", notes: song.notes });
         await writeQueue(queue);
+        await writeQueueMode("normal");
         return `已加入队列：《${song.name}》（队列共 ${queue.length} 首）`;
       },
     }),
@@ -1224,7 +1257,52 @@ export default defineExtension({
       output: queueSchema,
       run: async () => {
         await writeQueue([]);
+        await writeQueueMode("normal");
         return queueViewOf();
+      },
+    }),
+
+    shuffleplay: defineAction({
+      title: "Shuffle the whole library into the queue and play",
+      output: report,
+      run: async () => {
+        const index = await readBuiltinIndex();
+        const mine = await readMySongs();
+        const refs: QueueEntry[] = [
+          ...index.map(
+            (entry): QueueEntry => ({
+              name: entry.n,
+              source: "builtin",
+              notes: [],
+              noteCount: entry.c,
+              bid: entry.i,
+            }),
+          ),
+          ...mine.map(
+            (song): QueueEntry => ({
+              name: song.name,
+              source: "mine",
+              notes: [],
+              noteCount: song.notes.length / 2,
+              mid: song.id,
+            }),
+          ),
+        ];
+        if (refs.length === 0) {
+          return "曲库是空的，没法随机播放";
+        }
+        // Fisher-Yates; every tap reshuffles from scratch.
+        for (let i = refs.length - 1; i > 0; i--) {
+          const j = Math.floor(Math.random() * (i + 1));
+          [refs[i], refs[j]] = [refs[j], refs[i]];
+        }
+        await writeQueue(refs);
+        await writeQueueMode("shuffle");
+        const seq = await sendCommand("play");
+        await appendLog(
+          `${stamp()} 随机播放：全部 ${refs.length} 首已洗牌入队（#${seq}）`,
+        );
+        return `随机播放：全部 ${refs.length} 首已随机排入播放列表，开始播放——切回光遇即可`;
       },
     }),
 

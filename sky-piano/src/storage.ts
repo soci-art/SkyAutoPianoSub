@@ -35,6 +35,18 @@ export interface QueueEntry {
   /** "builtin" (from the shipped library) or "mine" (imported). */
   source: string;
   notes: number[];
+  /**
+   * Note count when the notes themselves live outside the queue
+   * (shuffle queues reference library entries instead of inlining
+   * them: a full-library shuffle would otherwise rewrite ~7 MB on
+   * every queue edit). Notes are resolved by the service at song
+   * start. Absent for ordinary entries, whose notes are inline.
+   */
+  noteCount?: number;
+  /** Built-in library id, for reference-resolved entries. */
+  bid?: number;
+  /** My-library id, for reference-resolved entries. */
+  mid?: string;
 }
 
 export type PlayerState = "idle" | "playing" | "paused";
@@ -79,6 +91,22 @@ export const readQueue = async (): Promise<QueueEntry[]> =>
 
 export const writeQueue = (queue: QueueEntry[]) =>
   writeJson("queue.json", queue);
+
+/**
+ * How the current queue was built. "shuffle" queues come from the
+ * shuffle-play entry and display as a random list instead of a
+ * count. Written by queue-mutating actions; the page only reads it.
+ */
+export type QueueMode = "normal" | "shuffle";
+
+export const readQueueMode = async (): Promise<QueueMode> =>
+  ((await readJson<{ mode?: string }>("queuemode.json"))?.mode ===
+  "shuffle"
+    ? "shuffle"
+    : "normal");
+
+export const writeQueueMode = (mode: QueueMode) =>
+  writeJson("queuemode.json", { mode });
 
 export interface PlayerSettings {
   /** Playback speed multiplier, 0.5 - 2.0. */
