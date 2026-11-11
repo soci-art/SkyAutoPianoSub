@@ -73,7 +73,7 @@ import {
 
 const VERSION = "0.2.7";
 const FEED_URL =
-  "https://github.com/soci-art/SkyAutoPiano/releases/latest/download/swiplets.json";
+  "https://github.com/soci-art/SkyAutoPianoSub/releases/latest/download/swiplets.json";
 const FEED_MIRRORS = [
   "https://ghfast.top/" + FEED_URL,
   "https://gh-proxy.com/" + FEED_URL,

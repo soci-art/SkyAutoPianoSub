@@ -2,10 +2,10 @@
   "name": "sky-piano-swiplets",
   "private": true,
   "source": {
-    "name": "SkyAutoPiano",
+    "name": "SkyAutoPianoSub",
     "localizedNames": {
-      "zh-Hans": "SkyAutoPiano",
-      "zh-Hant": "SkyAutoPiano"
+      "zh-Hans": "SkyAutoPianoSub",
+      "zh-Hant": "SkyAutoPianoSub"
     },
     "icon": {
       "color": "purple",
