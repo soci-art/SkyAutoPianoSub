@@ -1579,7 +1579,9 @@ export default defineExtension({
         };
         const url = links[which] ?? "";
         if (!url) {
-          return "导入链接还没备好——先在「快捷指令」App 里手动建：动作选「运行 Swiplet 动作」，再选对应的小圆点动作";
+          return (await dataFileExists("APP_EDITION"))
+            ? "导入链接还没备好——先在「快捷指令」App 里手动建：动作选「运行弹琴操作」，再选对应的小圆点动作"
+            : "导入链接还没备好——先在「快捷指令」App 里手动建：动作选「运行 Swiplet 动作」，再选对应的小圆点动作";
         }
         await device.launchApplication("com.apple.shortcuts", {});
         return `已打开快捷指令，请点开导入链接添加：${url}`;

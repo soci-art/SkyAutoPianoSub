@@ -27,6 +27,7 @@ import {
   font,
   foregroundStyle,
   frame,
+  listRowBackground,
   listRowSeparator,
   navigationTitle,
   padding,
@@ -55,7 +56,7 @@ const strings: typeof locales.en = Object.assign(
 
 const piano = actions<typeof extension>();
 
-const VERSION = "0.4.1";
+const VERSION = "0.4.2";
 const LIST_LIMIT = 30;
 
 // Edition split (spec items 16/21): inside the standalone app the
@@ -208,6 +209,28 @@ const EntryRow = ({
   </HStack>
 );
 
+// The app shell's floating tab bar overlays the bottom of the piano
+// surface, so every list ends with this clear spacer row: the list
+// frame itself stays full-height (the content extends to the bottom
+// edge, like the Settings page) while the last real row can still
+// scroll clear of the bar. A bottom padding on the List instead
+// shrinks the list frame and leaves a dead strip at the bottom —
+// the 1.0.1 build 1 bug.
+const BottomSpacer = () => (
+  <Section>
+    <Text
+      modifiers={[
+        frame({ height: 84 }),
+        listRowBackground("clear"),
+        listRowSeparator("hidden"),
+        foregroundStyle("clear"),
+      ]}
+    >
+      {" "}
+    </Text>
+  </Section>
+);
+
 const songRow = (
   song: SongEntry,
   onAdd: (song: SongEntry) => void,
@@ -287,6 +310,7 @@ export default function App() {
   const [queueMode, setQueueMode] = useState("normal");
   const [isApp, setIsApp] = useState(false);
   const [appFeed, setAppFeed] = useState("");
+  const [appBuild, setAppBuild] = useState("");
   const [appLatest, setAppLatest] = useState("");
   const [fullLib, setFullLib] = useState<SongEntry[] | null>(null);
   const [pipOn, setPipOn] = useState(false);
@@ -445,7 +469,55 @@ export default function App() {
       .catch(() => undefined);
   };
 
+  // Edition probe: the host drops APP_EDITION / APP_FEED / APP_BUILD
+  // into the data directory in the app build and never in the plugin
+  // build. It runs on every refresh — including the first automatic
+  // one when the page loads — so the page knows it is the app edition
+  // right away. (Before 0.4.2 the probe only ran on a manual
+  // 「刷新状态」 tap, so the app opened looking like the plugin
+  // edition: no hot-songs entry, and the built-in library row showed
+  // its song count.) The one-time app-edition loads (full library,
+  // hot chart, auto-swipe setting) are guarded so the periodic
+  // refresh does not refetch them.
+  const editionLoaded = useRef(false);
+  const probeEdition = async () => {
+    try {
+      const dir = dataDirectory;
+      const names: string[] = [];
+      for (const entry of await dir.list()) {
+        names.push(entry.name);
+      }
+      const app = names.includes("APP_EDITION");
+      setIsApp(app);
+      if (!app) {
+        return;
+      }
+      const feedFile = await dir
+        .file("APP_FEED")
+        .text()
+        .catch(() => "");
+      setAppFeed(feedFile.trim());
+      const buildFile = await dir
+        .file("APP_BUILD")
+        .text()
+        .catch(() => "");
+      setAppBuild(buildFile.trim());
+      if (!editionLoaded.current) {
+        editionLoaded.current = true;
+        loadFullLib();
+        loadHot();
+        piano
+          .getautoswipe()
+          .then((value) => setAutoSwipe(value === "on"))
+          .catch(() => undefined);
+      }
+    } catch {
+      // No readable data directory yet; the next refresh retries.
+    }
+  };
+
   const refreshStatus = (announce: boolean) => {
+    void probeEdition();
     piano
       .status()
       .then((view) => {
@@ -472,32 +544,6 @@ export default function App() {
             "当前状态",
             `状态：${stateText(view.state)}，${playing}，${age}。\n键格校准：${view.calText}`,
           );
-          // The announce tap doubles as the edition probe: the host
-          // drops APP_EDITION / APP_FEED into the data directory in
-          // the app build and never in the plugin build. Repeated
-          // probes are harmless (same file names every time).
-          (async () => {
-            const dir = dataDirectory;
-            const names: string[] = [];
-            for (const entry of await dir.list()) {
-              names.push(entry.name);
-            }
-            const app = names.includes("APP_EDITION");
-            setIsApp(app);
-            if (app) {
-              loadFullLib();
-              loadHot();
-              piano
-                .getautoswipe()
-                .then((value) => setAutoSwipe(value === "on"))
-                .catch(() => undefined);
-              const feedFile = await dir
-                .file("APP_FEED")
-                .text()
-                .catch(() => "");
-              setAppFeed(feedFile.trim());
-            }
-          })().catch(() => undefined);
         }
       })
       .catch(() => undefined);
@@ -521,24 +567,48 @@ export default function App() {
   // trying the direct GitHub URL first, then the two mirrors.
   const checkAppUpdate = () =>
     step("检测更新", async () => {
-      const fallback = `已是最新版（插件 ${VERSION}）`;
+      const fallback = "已是最新版";
       if (!appFeed) {
         return fallback;
       }
       const http = new Client();
-      const readVersion = async (url: string) => {
+      const readUpdate = async (url: string) => {
         const response = await http.fetch(url);
         if (!response.ok) {
           return null;
         }
-        const data = (await response.json()) as { version?: string };
-        return data.version ?? null;
+        const data = (await response.json()) as {
+          version?: string;
+          build?: number | string;
+        };
+        if (!data.version) {
+          return null;
+        }
+        return {
+          version: data.version,
+          build: data.build != null ? String(data.build) : null,
+        };
       };
-      const verdict = (version: string) => {
-        setAppLatest(version);
-        return versionNewer(version, appFeed)
-          ? `有新版 App ${version}（当前 ${appFeed}），到 SkyAutoPianoApp 的发行版更新`
-          : `已是最新版（App ${appFeed}）`;
+      const verdict = (update: { version: string; build: string | null }) => {
+        setAppLatest(update.version);
+        const remote = update.build
+          ? `${update.version}(${update.build})`
+          : update.version;
+        const current = appBuild ? `${appFeed}(${appBuild})` : appFeed;
+        // A higher version is an update; the same version with a
+        // higher build is one too (same-version replacement builds).
+        // Old releases whose app-update.json has no build field fall
+        // back to the version-only comparison.
+        const newer =
+          versionNewer(update.version, appFeed) ||
+          (update.version === appFeed &&
+            update.build !== null &&
+            appBuild !== "" &&
+            (parseInt(update.build, 10) || 0) >
+              (parseInt(appBuild, 10) || 0));
+        return newer
+          ? `有新版 App ${remote}（当前 ${current}），到 SkyAutoPianoApp 的发行版更新`
+          : `已是最新版（App ${current}）`;
       };
       // The repo's newest release is usually a daily charts release,
       // which carries no app-update.json, so the plain
@@ -576,9 +646,9 @@ export default function App() {
             "https://gh-proxy.com/" + base,
           ]) {
             try {
-              const version = await readVersion(url);
-              if (version) {
-                return verdict(version);
+              const update = await readUpdate(url);
+              if (update) {
+                return verdict(update);
               }
             } catch {
               // Try the next source.
@@ -590,9 +660,9 @@ export default function App() {
       }
       for (const url of [APP_FEED_URL, ...APP_FEED_MIRRORS]) {
         try {
-          const version = await readVersion(url);
-          if (version) {
-            return verdict(version);
+          const update = await readUpdate(url);
+          if (update) {
+            return verdict(update);
           }
         } catch {
           // Try the next source.
@@ -629,7 +699,7 @@ export default function App() {
     <Host style={{ flex: 1 }}>
       <NavigationStack>
         <List
-          modifiers={[navigationTitle(strings.title), padding({ bottom: 84 })]}
+          modifiers={[navigationTitle(strings.title)]}
         >
           <Section>
             <NavigationLink value="tutorial">
@@ -744,7 +814,11 @@ export default function App() {
               />
             ) : null}
             <Text modifiers={[foregroundStyle(GRAY), font({ size: 13 })]}>
-              {strings.currentVersion}：{VERSION}
+              {isApp
+                ? appFeed
+                  ? `${strings.currentVersion}：${appFeed}${appBuild ? `(${appBuild})` : ""}`
+                  : `${strings.currentVersion}：读取中…`
+                : `${strings.currentVersion}：${VERSION}`}
               {feedVersion && !isApp
                 ? versionNewer(feedVersion, VERSION)
                   ? `（仓库有 ${feedVersion}，去 Swipt 的仓库更新）`
@@ -849,6 +923,20 @@ export default function App() {
             <BlockButton
               label="停止"
               onPress={() => step("停止", () => piano.stop())}
+            />
+            <BlockButton
+              danger
+              label="清除播放列表"
+              onPress={() =>
+                step("清除播放列表", async () => {
+                  const view = await piano.queueclear();
+                  if (view) {
+                    setQueue(view.entries);
+                    setQueueMode(view.mode ?? "normal");
+                  }
+                  return "播放列表已清空";
+                })
+              }
             />
           </Section>
 
@@ -960,15 +1048,18 @@ export default function App() {
             ) : null}
             <BlockButton label={strings.back} onPress={exit} />
           </Section>
+          <BottomSpacer />
         </List>
 
         <NavigationDestination value="tutorial">
           <List
-            modifiers={[navigationTitle(strings.tutorial), padding({ bottom: 84 })]}
+            modifiers={[navigationTitle(strings.tutorial)]}
           >
             <Section title="准备">
               <Text>
-                1. 打开 LocalDevVPN，确认 Swipt 已连接；回到本页打开「播放服务」开关。
+                {isApp
+                  ? "1. 打开 LocalDevVPN，确认已连接；回到本页打开「播放服务」开关。"
+                  : "1. 打开 LocalDevVPN，确认 Swipt 已连接；回到本页打开「播放服务」开关。"}
               </Text>
               <Text>
                 2. 打开光遇，走到钢琴前拿出乐器，让 15 个键完整显示在屏幕上。
@@ -991,7 +1082,9 @@ export default function App() {
             </Section>
             <Section title="小圆点（游戏里控制）">
               <Text>
-                6. 先在「快捷指令」App 里建三个快捷指令：动作都选「运行 Swiplet 动作」，分别选光遇弹琴的暂停/继续、下一首、停止。再去系统设置 → 辅助功能 → 触控 → 辅助触控：打开小圆点，把「单点」绑暂停/继续、「轻点两下」绑下一首、「长按」绑停止。
+                {isApp
+                  ? "6. 先在「快捷指令」App 里建三个快捷指令：动作都选「运行弹琴操作」，分别选光遇弹琴的暂停/继续、下一首、停止。再去系统设置 → 辅助功能 → 触控 → 辅助触控：打开小圆点，把「单点」绑暂停/继续、「轻点两下」绑下一首、「长按」绑停止。"
+                  : "6. 先在「快捷指令」App 里建三个快捷指令：动作都选「运行 Swiplet 动作」，分别选光遇弹琴的暂停/继续、下一首、停止。再去系统设置 → 辅助功能 → 触控 → 辅助触控：打开小圆点，把「单点」绑暂停/继续、「轻点两下」绑下一首、「长按」绑停止。"}
               </Text>
               <Text>
                 7. 弹琴时把小圆点拖到屏幕角落，别压在琴键上。
@@ -999,18 +1092,19 @@ export default function App() {
             </Section>
             <Section title="更新">
               <Text>
-                8. 状态区的「检测更新」和曲库的「检测曲库更新」都连
-                GitHub（带国内直连镜像兜底）；提示有新版时，去 Swipt
-                的仓库页刷新订阅即可更新。
+                {isApp
+                  ? "8. 状态区的「检测更新」会连 GitHub 检查有没有新版 App（带国内直连镜像兜底）；曲库随 App 一起更新。提示有新版时，按提示去发行版页面下载新版安装包。"
+                  : "8. 状态区的「检测更新」和曲库的「检测曲库更新」都连 GitHub（带国内直连镜像兜底）；提示有新版时，去 Swipt 的仓库页刷新订阅即可更新。"}
               </Text>
             </Section>
+            <BottomSpacer />
           </List>
         </NavigationDestination>
 
         <NavigationDestination value="builtinlib">
           {isApp ? (
             <List
-              modifiers={[navigationTitle(strings.builtin), padding({ bottom: 84 })]}
+              modifiers={[navigationTitle(strings.builtin)]}
             >
               <Section>
                 <TextField
@@ -1068,10 +1162,11 @@ export default function App() {
                   }
                 />
               </Section>
+              <BottomSpacer />
             </List>
           ) : (
             <List
-              modifiers={[navigationTitle(strings.builtin), padding({ bottom: 84 })]}
+              modifiers={[navigationTitle(strings.builtin)]}
             >
               <Section>
                 <TextField placeholder="搜索歌名或作者" text={builtinSearch} />
@@ -1098,13 +1193,14 @@ export default function App() {
                   }
                 />
               </Section>
+              <BottomSpacer />
             </List>
           )}
         </NavigationDestination>
 
         <NavigationDestination value="minelib">
           <List
-            modifiers={[navigationTitle(strings.library), padding({ bottom: 84 })]}
+            modifiers={[navigationTitle(strings.library)]}
           >
             <Section title={`${strings.library} · ${mineTotal} 首`}>
               <TextField placeholder="搜索我的歌曲" text={mySearch} />
@@ -1132,12 +1228,13 @@ export default function App() {
                 </SwipeActions>
               ))}
             </Section>
+            <BottomSpacer />
           </List>
         </NavigationDestination>
 
         <NavigationDestination value="hotpage">
           <List
-            modifiers={[navigationTitle("热门歌曲"), padding({ bottom: 84 })]}
+            modifiers={[navigationTitle("热门歌曲")]}
           >
             <Section>
               <Text>网易云、QQ 音乐、酷狗、汽水四家的热歌榜合在一起，只留下曲库里有的歌。榜单每天更新。</Text>
@@ -1176,12 +1273,13 @@ export default function App() {
                 </Text>
               </Section>
             )}
+            <BottomSpacer />
           </List>
         </NavigationDestination>
 
         <NavigationDestination value="queuepage">
           <List
-            modifiers={[navigationTitle("播放列表"), padding({ bottom: 84 })]}
+            modifiers={[navigationTitle("播放列表")]}
           >
             <Section
               title={
@@ -1276,19 +1374,20 @@ export default function App() {
             <Section>
               <BlockButton
                 danger
-                label="清空队列"
+                label="清除播放列表"
                 onPress={() =>
-                  step("清空队列", async () => {
+                  step("清除播放列表", async () => {
                     const view = await piano.queueclear();
                     if (view) {
                       setQueue(view.entries);
                       setQueueMode(view.mode ?? "normal");
                     }
-                    return "队列已清空";
+                    return "播放列表已清空";
                   })
                 }
               />
             </Section>
+            <BottomSpacer />
           </List>
         </NavigationDestination>
       </NavigationStack>
