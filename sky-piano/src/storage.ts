@@ -13,6 +13,16 @@ const readJson = async <T>(name: string): Promise<T | null> => {
 const writeJson = (name: string, value: unknown) =>
   dataDirectory.file(name).write(JSON.stringify(value));
 
+/** True when a file with this name exists in the data directory. */
+export const dataFileExists = async (name: string): Promise<boolean> => {
+  try {
+    await dataDirectory.file(name).text();
+    return true;
+  } catch {
+    return false;
+  }
+};
+
 export const readCalibration = () =>
   readJson<Calibration>("calibration.json");
 
@@ -111,6 +121,11 @@ export const writeQueueMode = (mode: QueueMode) =>
 export interface PlayerSettings {
   /** Playback speed multiplier, 0.5 - 2.0. */
   speed: number;
+  /** Spec item 26: swipe a positively identified notification
+   * banner away and resume playing. Default off. */
+  autoSwipeBanner?: boolean;
+  /** Spec item 26: the one-time Do-Not-Disturb reminder was shown. */
+  dndReminded?: boolean;
 }
 
 export const readSettings = async (): Promise<PlayerSettings> => {
@@ -121,7 +136,11 @@ export const readSettings = async (): Promise<PlayerSettings> => {
     saved.speed <= 2
       ? saved.speed
       : 1;
-  return { speed };
+  return {
+    speed,
+    autoSwipeBanner: saved?.autoSwipeBanner === true,
+    dndReminded: saved?.dndReminded === true,
+  };
 };
 
 export const writeSettings = (settings: PlayerSettings) =>
@@ -139,6 +158,8 @@ export interface LibraryEntry {
   c: number;
   /** Duration of the last note, ms in sheet time. */
   d: number;
+  /** Sort key: pinyin for Chinese titles, lowercase otherwise. */
+  s?: string;
 }
 
 let builtinIndexCache: LibraryEntry[] | null = null;

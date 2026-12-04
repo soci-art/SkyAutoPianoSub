@@ -55,7 +55,7 @@ const strings: typeof locales.en = Object.assign(
 
 const piano = actions<typeof extension>();
 
-const VERSION = "0.4.0";
+const VERSION = "0.4.1";
 const LIST_LIMIT = 30;
 
 // Edition split (spec items 16/21): inside the standalone app the
@@ -234,6 +234,20 @@ const songRow = (
     </Button>
   </HStack>
 );
+
+/** Dotted-numeric compare: is `a` a newer version than `b`? */
+const versionNewer = (a: string, b: string): boolean => {
+  const pa = a.split(".").map((x) => parseInt(x, 10) || 0);
+  const pb = b.split(".").map((x) => parseInt(x, 10) || 0);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const x = pa[i] ?? 0;
+    const y = pb[i] ?? 0;
+    if (x !== y) {
+      return x > y;
+    }
+  }
+  return false;
+};
 
 export default function App() {
   // Formal version 0.2.2. Main page: status, import, library entry
@@ -522,9 +536,9 @@ export default function App() {
       };
       const verdict = (version: string) => {
         setAppLatest(version);
-        return version === appFeed
-          ? `已是最新版（App ${appFeed}）`
-          : `有新版 App ${version}（当前 ${appFeed}），到 SkyAutoPianoApp 的发行版更新`;
+        return versionNewer(version, appFeed)
+          ? `有新版 App ${version}（当前 ${appFeed}），到 SkyAutoPianoApp 的发行版更新`
+          : `已是最新版（App ${appFeed}）`;
       };
       // The repo's newest release is usually a daily charts release,
       // which carries no app-update.json, so the plain
@@ -731,10 +745,12 @@ export default function App() {
             ) : null}
             <Text modifiers={[foregroundStyle(GRAY), font({ size: 13 })]}>
               {strings.currentVersion}：{VERSION}
-              {feedVersion
-                ? feedVersion === VERSION
-                  ? "（已是最新版）"
-                  : `（仓库有 ${feedVersion}，去 Swipt 的仓库更新）`
+              {feedVersion && !isApp
+                ? versionNewer(feedVersion, VERSION)
+                  ? `（仓库有 ${feedVersion}，去 Swipt 的仓库更新）`
+                  : feedVersion === VERSION
+                    ? "（已是最新版）"
+                    : ""
                 : ""}
             </Text>
             <HStack spacing={10}>

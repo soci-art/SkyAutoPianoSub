@@ -39,6 +39,7 @@ import {
   type MySong,
   type PlayerStatus,
   type QueueEntry,
+  dataFileExists,
 } from "./storage";
 
 /**
@@ -89,7 +90,7 @@ import {
  * confirm-before-save gate, dual update checks over the mirrors.
  */
 
-const VERSION = "0.4.0";
+const VERSION = "0.4.1";
 const FEED_URL =
   "https://github.com/soci-art/SkyAutoPianoSub/releases/latest/download/swiplets.json";
 const HOT_URL =
@@ -1269,6 +1270,9 @@ export default defineExtension({
       title: "Check GitHub for a newer version",
       output: report,
       run: async (_, { signal }) => {
+        if (await dataFileExists("APP_EDITION")) {
+          return "这是独立 App 版，插件仓库的版本跟它无关；有没有新版 App 看首页的「检测更新」。";
+        }
         const remote = await remoteFeedVersion(signal);
         if (!remote) {
           return "检测更新失败：直连和国内镜像都没拉到订阅（检查网络后重试）";
@@ -1283,6 +1287,9 @@ export default defineExtension({
       title: "Check whether the built-in library has an update",
       output: report,
       run: async (_, { signal }) => {
+        if (await dataFileExists("APP_EDITION")) {
+          return "App 版的曲库随 App 一起更新，点首页的「检测更新」看有没有新版 App。";
+        }
         const remote = await remoteFeedVersion(signal);
         if (!remote) {
           return "检测曲库更新失败：直连和国内镜像都没拉到订阅（检查网络后重试）";
@@ -1602,7 +1609,7 @@ export default defineExtension({
         const chart = (await fetchReleaseJson(
           http,
           "soci-art/SkyAutoPianoApp",
-          "charts-",
+          "charts",
           "hot.json",
           signal,
         ).catch(() => null)) as Chart | null;
