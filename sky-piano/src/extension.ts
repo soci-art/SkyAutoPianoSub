@@ -1,3 +1,4 @@
+import * as accessibility from "@swipt/api/accessibility";
 import * as device from "@swipt/api/device";
 import { requestValue } from "@swipt/api/app-intents";
 import { Client } from "@swipt/api/http";
@@ -41,7 +42,7 @@ import {
 } from "./storage";
 
 /**
- * SkyAutoPiano 0.2.8 - the UI trio Grace locked on 2026-11-10
+ * SkyAutoPiano 0.3.0 - the UI trio Grace locked on 2026-11-10
  * 23:20. (1) The page's transport section keeps only Start and
  * Stop; Pause/Resume and Next leave the page (their actions stay
  * for the AssistiveTouch shortcuts). (2) Playlist rows render
@@ -88,13 +89,68 @@ import {
  * confirm-before-save gate, dual update checks over the mirrors.
  */
 
-const VERSION = "0.2.8";
+const VERSION = "0.4.0";
 const FEED_URL =
   "https://github.com/soci-art/SkyAutoPianoSub/releases/latest/download/swiplets.json";
+const HOT_URL =
+  "https://github.com/soci-art/SkyAutoPianoApp/releases/latest/download/hot.json";
 const FEED_MIRRORS = [
   "https://ghfast.top/" + FEED_URL,
   "https://gh-proxy.com/" + FEED_URL,
 ];
+
+
+// Resolve a file from the newest release whose tag starts with a
+// prefix (e.g. the daily charts-* releases): the repo's "latest"
+// release is not always the one carrying the file, so go through
+// the releases API and then download by tag, mirrors included.
+const fetchReleaseJson = async (
+  http: Client,
+  repo: string,
+  tagPrefix: string,
+  fileName: string,
+  signal?: AbortSignal,
+): Promise<unknown> => {
+  const api = `https://api.github.com/repos/${repo}/releases?per_page=30`;
+  for (const apiUrl of [api, "https://gh-proxy.com/" + api]) {
+    try {
+      const response = await http.fetch(apiUrl, { signal });
+      if (!response.ok) {
+        continue;
+      }
+      const releases = (await response.json()) as {
+        tag_name?: string;
+        assets?: { name?: string }[];
+      }[];
+      const target = (releases ?? []).find(
+        (release) =>
+          (release.tag_name ?? "").startsWith(tagPrefix) &&
+          (release.assets ?? []).some((asset) => asset.name === fileName),
+      );
+      if (!target?.tag_name) {
+        continue;
+      }
+      const base = `https://github.com/${repo}/releases/download/${target.tag_name}/${fileName}`;
+      for (const url of [
+        base,
+        "https://ghfast.top/" + base,
+        "https://gh-proxy.com/" + base,
+      ]) {
+        try {
+          const fileResponse = await http.fetch(url, { signal });
+          if (fileResponse.ok) {
+            return await fileResponse.json();
+          }
+        } catch {
+          // Try the next source.
+        }
+      }
+    } catch {
+      // Try the next API source.
+    }
+  }
+  return null;
+};
 
 const POLL_MS = 120;
 /** A finger stays down this long for a plain tap group. */
@@ -207,6 +263,7 @@ const songEntryJsonSchema = {
     id: { type: "string" },
     name: { type: "string" },
     meta: { type: "string" },
+    section: { type: "string" },
   },
   required: ["id", "name", "meta"],
   additionalProperties: false,
@@ -227,6 +284,8 @@ interface SongEntry {
   id: string;
   name: string;
   meta: string;
+  /** A-Z section letter (app edition full-list mode only). */
+  section?: string;
 }
 
 interface SongList {
@@ -527,6 +586,12 @@ const groupNotes = (flat: number[]): Group[] => {
 
 const runService = async (signal: AbortSignal): Promise<void> => {
   let status: PlayerStatus = (await readStatus()) ?? freshStatus();
+  // Re-widen the state field: the startup reset below narrows the
+  // property's flow type to "idle", which then makes every later
+  // comparison against "paused" a type error. The status object is
+  // mutated across the whole service loop, so keep it the full
+  // PlayerStatus shape.
+  status = status as PlayerStatus;
   status.state = "idle";
   status.song = "";
   status.queueIndex = 0;
@@ -745,6 +810,58 @@ const runService = async (signal: AbortSignal): Promise<void> => {
   let preEst = PREAMBLE_INIT_MS;
   let lastCmdReadAt = 0;
 
+  // --- Spec item 26: notification watch --------------------------------
+  // While playing, a low-frequency check (every ~3 s) reads the
+  // foreground app and the SpringBoard accessibility tree. Leaving
+  // Sky, or a notification banner sitting in the top zone, freezes
+  // playback exactly like a manual pause; nothing ever auto-resumes
+  // unless the auto-swipe setting is on AND a banner was positively
+  // identified (a full-screen call UI never counts as a banner).
+  let lastBannerCheckAt = 0;
+  let bannerStrikes = 0;
+
+  const freezePlayback = () => {
+    pausedSongPosMs =
+      dispatchIdx < dispatches.length
+        ? dispatches[dispatchIdx].t
+        : dispatches.length > 0
+          ? dispatches[dispatches.length - 1].t
+          : 0;
+    status.state = "paused";
+  };
+
+  const bannerPresent = async (): Promise<boolean> => {
+    try {
+      const snap = await accessibility.snapshot({
+        scope: "springBoard",
+        signal,
+      });
+      let found = false;
+      const visit = (el: accessibility.AccessibilityElement) => {
+        if (found) {
+          return;
+        }
+        const label = el.label ?? "";
+        if (
+          el.frame &&
+          el.frame[1] < 130 &&
+          (label.includes("通知") ||
+            label.toLowerCase().includes("notification"))
+        ) {
+          found = true;
+          return;
+        }
+        for (const child of el.children) {
+          visit(child);
+        }
+      };
+      visit(snap.root);
+      return found;
+    } catch {
+      return false;
+    }
+  };
+
   // How long a dispatch occupies the host input queue: a tap is a
   // bare set + 1 ms + lift; a touch plays whole 20 ms frames until
   // its span elapses.
@@ -834,6 +951,14 @@ const runService = async (signal: AbortSignal): Promise<void> => {
             }
           }
           queuePos = 0;
+          bannerStrikes = 0;
+          const playSettings = await readSettings();
+          if (!playSettings.dndReminded) {
+            await writeSettings({ ...playSettings, dndReminded: true });
+            await appendLog(
+              `${stamp()} 提醒（只提醒这一次）：弹琴前先开专注模式/勿扰，免得通知横幅挡住琴键、点错跳出游戏`,
+            );
+          }
           if (queue.length === 0) {
             await appendLog(`${stamp()} 开始播放：队列是空的`);
           } else {
@@ -851,18 +976,18 @@ const runService = async (signal: AbortSignal): Promise<void> => {
           // in the host queue (at most PIPELINE_AHEAD_MS of music)
           // still sound, then silence. The position stays exact:
           // resume re-anchors from this dispatch.
-          pausedSongPosMs =
-            dispatchIdx < dispatches.length
-              ? dispatches[dispatchIdx].t
-              : dispatches.length > 0
-                ? dispatches[dispatches.length - 1].t
-                : 0;
-          status.state = "paused";
-        } else if (command.cmd === "resume" && status.state === "paused") {
+          freezePlayback();
+        } else if (
+          command.cmd === "resume" &&
+          (status.state as string) === "paused"
+        ) {
           songStartAt = Date.now() + 300 - pausedSongPosMs / status.speed;
           status.state = "playing";
         } else if (command.cmd === "next") {
-          if (status.state === "playing" || status.state === "paused") {
+          if (
+            status.state === "playing" ||
+            (status.state as string) === "paused"
+          ) {
             if (queuePos + 1 < queue.length) {
               queuePos += 1;
               await startSong(queuePos);
@@ -881,6 +1006,60 @@ const runService = async (signal: AbortSignal): Promise<void> => {
           await finishToIdle();
         }
         await persist();
+      }
+
+      // Notification watch (spec item 26): runs before the feed
+      // block so a freeze takes effect in the same iteration.
+      if (
+        status.state === "playing" &&
+        Date.now() - lastBannerCheckAt > 3000
+      ) {
+        lastBannerCheckAt = Date.now();
+        try {
+          const fg = (await device.foregroundApplication.get({ signal })) ?? "";
+          const away = fg !== "" && !fg.toLowerCase().includes("sky");
+          const banner = away ? false : await bannerPresent();
+          if (away || banner) {
+            freezePlayback();
+            const watchSettings = await readSettings();
+            if (
+              banner &&
+              watchSettings.autoSwipeBanner &&
+              bannerStrikes < 3
+            ) {
+              bannerStrikes += 1;
+              const size = landscapeSize(await device.info({ signal }));
+              await input
+                .swipe([size.width / 2, 44], [size.width / 2, 6], {
+                  durationMs: 180,
+                  signal,
+                })
+                .catch(() => undefined);
+              await sleep(600, { signal }).catch(() => undefined);
+              if (!(await bannerPresent())) {
+                songStartAt =
+                  Date.now() + 300 - pausedSongPosMs / status.speed;
+                status.state = "playing";
+                await appendLog(
+                  `${stamp()} 通知横幅已滑掉，继续播放《${status.song}》`,
+                );
+              } else {
+                await appendLog(
+                  `${stamp()} 通知横幅还在，已暂停《${status.song}》——手动处理后来本页点继续`,
+                );
+              }
+            } else {
+              await appendLog(
+                away
+                  ? `${stamp()} 已离开光遇（前台是 ${fg}），已暂停《${status.song}》——回游戏后来本页点继续`
+                  : `${stamp()} 检测到通知横幅，已暂停《${status.song}》——处理掉后来本页点继续`,
+              );
+            }
+            await persist();
+          }
+        } catch {
+          // A failed check must never disturb playback.
+        }
       }
 
       if (status.state === "playing" && cal) {
@@ -1135,6 +1314,13 @@ export default defineExtension({
       run: async ({ query, limit }) => {
         const index = await readBuiltinIndex();
         const q = query.trim().toLowerCase();
+        // App edition (spec item 18): an empty query returns the whole
+        // library in one payload, sorted by the precomputed sort key
+        // (pinyin for Chinese titles) and stamped with A-Z section
+        // letters; the page re-filters locally as the user types. The
+        // plugin edition keeps the capped search behaviour; both share
+        // this action, the page decides how to ask.
+        const full = !q && limit >= index.length;
         const hits = q
           ? index.filter(
               (entry) =>
@@ -1142,12 +1328,24 @@ export default defineExtension({
                 entry.a.toLowerCase().includes(q),
             )
           : index;
+        const sorted = full
+          ? [...hits].sort((x, y) => {
+              const kx = x.s ?? x.n.toLowerCase();
+              const ky = y.s ?? y.n.toLowerCase();
+              return kx < ky ? -1 : kx > ky ? 1 : x.n < y.n ? -1 : 1;
+            })
+          : hits;
         return {
           total: hits.length,
-          entries: hits.slice(0, Math.max(1, limit)).map((entry) => ({
+          entries: sorted.slice(0, Math.max(1, limit)).map((entry) => ({
             id: `b${entry.i}`,
             name: entry.n,
             meta: `${entry.c} 音 · ${fmtDuration(entry.d)}`,
+            ...(full
+              ? {
+                  section: ((entry.s ?? entry.n).charAt(0) || "#").toUpperCase(),
+                }
+              : {}),
           })),
           libtotal: index.length,
         };
@@ -1303,6 +1501,154 @@ export default defineExtension({
           `${stamp()} 随机播放：全部 ${refs.length} 首已洗牌入队（#${seq}）`,
         );
         return `随机播放：全部 ${refs.length} 首已随机排入播放列表，开始播放——切回光遇即可`;
+      },
+    }),
+
+    gotoassistive: defineAction({
+      title: "Open Settings and navigate to AssistiveTouch",
+      output: report,
+      run: async (_, { signal }) => {
+        // Spec items 10/11/15: recognition-driven navigation. Every
+        // step waits for its target element (bounded) and taps only
+        // what it positively found; anything unrecognized stops the
+        // walk and reports, so a Settings redesign degrades to the
+        // manual path text instead of a blind mis-tap.
+        const waitTap = async (
+          selector: accessibility.AccessibilitySelector,
+          what: string,
+        ): Promise<boolean> => {
+          const el = await accessibility
+            .find(selector, { timeoutMs: 8000, signal })
+            .catch(() => null);
+          if (!el) {
+            await appendLog(`${stamp()} 自动设置停在「${what}」：没认出这一屏`);
+            return false;
+          }
+          await accessibility.tap(el, { signal }).catch(() => undefined);
+          await sleep(900, { signal }).catch(() => undefined);
+          return true;
+        };
+        await device.launchApplication("com.apple.Preferences", { signal });
+        await sleep(1500, { signal }).catch(() => undefined);
+        const search = await accessibility
+          .find({ traits: ["searchField"] }, { timeoutMs: 8000, signal })
+          .catch(() => null);
+        if (!search) {
+          return "没认出设置顶部的搜索框，已停下。手动走：设置 → 辅助功能 → 触控 → 辅助触控";
+        }
+        await accessibility
+          .setText(search, "辅助触控", { signal })
+          .catch(() => undefined);
+        await sleep(1200, { signal }).catch(() => undefined);
+        if (!(await waitTap({ label: "辅助触控" }, "搜索结果"))) {
+          return "搜到了但没认出「辅助触控」这一行，已停下。手动点搜索结果里的「辅助触控」即可";
+        }
+        const toggle = await accessibility
+          .find(
+            (el) =>
+              el.traits.includes("button") &&
+              (el.label ?? "").includes("辅助触控"),
+            { timeoutMs: 5000, signal },
+          )
+          .catch(() => null);
+        return toggle
+          ? "已到辅助触控页面：把最上面的开关打开，再往下把单点、轻点两下、长按分别绑到三个快捷指令"
+          : "已到辅助触控附近：请确认最上面的「辅助触控」开关是打开的，再往下绑三个手势";
+      },
+    }),
+
+    addshortcut: defineAction({
+      title: "Open a pre-made shortcut import link",
+      input: report,
+      output: report,
+      run: async (which) => {
+        // Spec item 9: the three import links are captured on a real
+        // device once the app exists; until then the constants below
+        // stay empty and the page shows the manual instructions.
+        const links: Record<string, string> = {
+          pauseresume: "",
+          next: "",
+          stop: "",
+        };
+        const url = links[which] ?? "";
+        if (!url) {
+          return "导入链接还没备好——先在「快捷指令」App 里手动建：动作选「运行 Swiplet 动作」，再选对应的小圆点动作";
+        }
+        await device.launchApplication("com.apple.shortcuts", {});
+        return `已打开快捷指令，请点开导入链接添加：${url}`;
+      },
+    }),
+
+    fetchhot: defineAction({
+      title: "Fetch the merged hot-songs chart",
+      output: report,
+      run: async (_, { signal }) => {
+        const http = new Client();
+        type Chart = {
+          date?: string;
+          songs?: { name: string; meta: string; bid: number }[];
+        };
+        const format = (chart: Chart) => {
+          const rows = (chart.songs ?? [])
+            .map(
+              (song, i) =>
+                `${i + 1}\t${song.name}\t${song.meta}\t${song.bid}`,
+            )
+            .join("\n");
+          return `${chart.date ?? ""}\n${rows}`;
+        };
+        // The newest charts-* release carries the fresh chart; the
+        // repo's "latest" release may be a version release instead.
+        const chart = (await fetchReleaseJson(
+          http,
+          "soci-art/SkyAutoPianoApp",
+          "charts-",
+          "hot.json",
+          signal,
+        ).catch(() => null)) as Chart | null;
+        if (chart) {
+          return format(chart);
+        }
+        const urls = [
+          HOT_URL,
+          "https://ghfast.top/" + HOT_URL,
+          "https://gh-proxy.com/" + HOT_URL,
+        ];
+        for (const url of urls) {
+          try {
+            const response = await http.fetch(url, { signal });
+            if (!response.ok) {
+              continue;
+            }
+            return format((await response.json()) as Chart);
+          } catch {
+            // Try the next source.
+          }
+        }
+        return "";
+      },
+    }),
+
+    setautoswipe: defineAction({
+      title: "Set the auto-swipe-banner switch",
+      input: report,
+      output: report,
+      run: async (value) => {
+        const settings = await readSettings();
+        const on = value === "on";
+        await writeSettings({ ...settings, autoSwipeBanner: on });
+        return on
+          ? "已开启：弹琴时来通知横幅，先暂停、把横幅滑掉、确认没了再继续弹"
+          : "已关闭：弹琴时来通知只暂停，不自动滑";
+      },
+    }),
+
+    getautoswipe: defineAction({
+      title: "Read the auto-swipe-banner switch",
+      output: report,
+      run: async () => {
+        const settings = await readSettings();
+        return settings.autoSwipeBanner ? "on" : "off";
       },
     }),
 

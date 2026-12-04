@@ -1,23 +1,44 @@
 import {
+  Alert,
   Button,
   Host,
+  HStack,
   LabeledContent,
   List,
   ListForEach,
   NavigationDestination,
   NavigationLink,
   NavigationStack,
+  Picker,
   Section,
+  Spacer,
+  Stepper,
   SwipeActions,
   Text,
   TextField,
   Toggle,
+  VStack,
 } from "@expo/ui/swift-ui";
 import { useNativeState } from "@expo/ui/swift-ui";
-import { navigationTitle } from "@expo/ui/swift-ui/modifiers";
+import {
+  background,
+  buttonStyle,
+  contentShape,
+  font,
+  foregroundStyle,
+  frame,
+  listRowSeparator,
+  navigationTitle,
+  padding,
+  pickerStyle,
+  shapes,
+  tag,
+} from "@expo/ui/swift-ui/modifiers";
 import { useEffect, useRef, useState } from "react";
 import { preferredLocalizations } from "@swipt/api/localization";
 import { actions, exit, useService } from "@swipt/api/swiplet";
+import { dataDirectory } from "@swipt/api/file-system";
+import { Client } from "@swipt/api/http";
 
 import locales from "../locales.json";
 import type extension from "./extension";
@@ -34,13 +55,27 @@ const strings: typeof locales.en = Object.assign(
 
 const piano = actions<typeof extension>();
 
-const VERSION = "0.2.8";
+const VERSION = "0.4.0";
 const LIST_LIMIT = 30;
+
+// Edition split (spec items 16/21): inside the standalone app the
+// bundled package carries an APP_EDITION marker in its data
+// directory (dropped by the fork build pipeline); the plugin
+// edition served from SkyAutoPianoSub never has it. The two
+// editions share this one source file.
+const APP_FEED_URL =
+  "https://github.com/soci-art/SkyAutoPianoApp/releases/latest/download/app-update.json";
+const APP_FEED_MIRRORS = [
+  "https://ghfast.top/" + APP_FEED_URL,
+  "https://gh-proxy.com/" + APP_FEED_URL,
+];
+
 
 interface SongEntry {
   id: string;
   name: string;
   meta: string;
+  section?: string;
 }
 
 interface QueueRow {
@@ -50,6 +85,155 @@ interface QueueRow {
 
 const stateText = (state: string) =>
   state === "playing" ? "播放中" : state === "paused" ? "已暂停" : "待机";
+
+// Spec item 14 + the 0.3.2 UI rebuild (Grace 2026-11-14): every
+// tappable control is a big filled block with rounded corners -
+// primary actions blue with white bold text, secondary ones light
+// gray with dark text. The fill is painted on the label itself with
+// a rounded-rectangle shape, and the same shape is declared as the
+// interaction content shape, so the WHOLE block is the tap target
+// (0.3.1 painted a square fill on the button and only the text
+// responded). The row separator is hidden for button rows so no
+// lines cross the blocks, and a small vertical padding on the
+// button keeps neighbouring blocks apart.
+const BlockButton = ({
+  label,
+  primary = false,
+  danger = false,
+  onPress,
+}: {
+  label: string;
+  primary?: boolean;
+  danger?: boolean;
+  onPress: () => void;
+}) => (
+  <Button
+    onPress={onPress}
+    modifiers={[
+      buttonStyle("plain"),
+      listRowSeparator("hidden"),
+      padding({ vertical: 5 }),
+      frame({ maxWidth: Infinity }),
+    ]}
+  >
+    <Text
+      modifiers={[
+        frame({ maxWidth: Infinity }),
+        padding({ vertical: 13 }),
+        background(
+          danger ? "#FF453A" : primary ? "#0A84FF" : "#E9E9EC",
+          shapes.roundedRectangle({
+            cornerRadius: 14,
+            roundedCornerStyle: "continuous",
+          }),
+        ),
+        contentShape(
+          shapes.roundedRectangle({
+            cornerRadius: 14,
+            roundedCornerStyle: "continuous",
+          }),
+          "interaction",
+        ),
+        foregroundStyle(primary || danger ? "#FFFFFF" : "#1C1C1E"),
+        font({ weight: "bold", size: 16 }),
+      ]}
+    >
+      {label}
+    </Text>
+  </Button>
+);
+
+// 0.4.0 redesign (Grace 2026-12-05, Apple HIG pass): status rows
+// pair a coloured dot with text (state never rides on colour
+// alone), library entries use Settings-style icon squares, and
+// song rows go two-line (title over a grey meta line) so long
+// titles stop squeezing into one line.
+const GRAY = "#8E8E93";
+const GREEN = "#30D158";
+const ORANGE = "#FF9F0A";
+const RED = "#FF453A";
+
+const StatusRow = ({
+  dot,
+  label,
+  value,
+}: {
+  dot: string;
+  label: string;
+  value: string;
+}) => (
+  <HStack spacing={8}>
+    <Text modifiers={[foregroundStyle(dot), font({ weight: "bold", size: 13 })]}>
+      ●
+    </Text>
+    <Text>{label}</Text>
+    <Spacer />
+    <Text modifiers={[foregroundStyle(GRAY)]}>{value}</Text>
+  </HStack>
+);
+
+const EntryRow = ({
+  glyph,
+  color,
+  label,
+  value,
+}: {
+  glyph: string;
+  color: string;
+  label: string;
+  value?: string;
+}) => (
+  <HStack spacing={12}>
+    <Text
+      modifiers={[
+        frame({ width: 30, height: 30 }),
+        background(
+          color,
+          shapes.roundedRectangle({
+            cornerRadius: 7,
+            roundedCornerStyle: "continuous",
+          }),
+        ),
+        foregroundStyle("#FFFFFF"),
+        font({ weight: "bold", size: 15 }),
+      ]}
+    >
+      {glyph}
+    </Text>
+    <Text>{label}</Text>
+    <Spacer />
+    {value ? (
+      <Text modifiers={[foregroundStyle(GRAY)]}>{value}</Text>
+    ) : null}
+  </HStack>
+);
+
+const songRow = (
+  song: SongEntry,
+  onAdd: (song: SongEntry) => void,
+) => (
+  <HStack key={song.id} spacing={10}>
+    <VStack alignment="leading" spacing={2}>
+      <Text modifiers={[font({ weight: "semibold", size: 16 })]}>
+        {song.name}
+      </Text>
+      <Text modifiers={[foregroundStyle(GRAY), font({ size: 13 })]}>
+        {song.meta}
+      </Text>
+    </VStack>
+    <Spacer />
+    <Button
+      onPress={() => onAdd(song)}
+      modifiers={[buttonStyle("plain")]}
+    >
+      <Text
+        modifiers={[foregroundStyle("#0A84FF"), font({ weight: "bold", size: 24 })]}
+      >
+        ＋
+      </Text>
+    </Button>
+  </HStack>
+);
 
 export default function App() {
   // Formal version 0.2.2. Main page: status, import, library entry
@@ -62,12 +246,20 @@ export default function App() {
   // failure there cannot break playback. Lists stay capped
   // server-side because this List renders every row it is given.
   const service = useService<typeof extension>();
-  const [lines, setLines] = useState<string[]>([]);
+  // 0.3.2: operation results are reported with a modal dialog
+  // (Grace 2026-11-14) instead of log lines appended to the status
+  // section, where they were easy to miss - the clipboard import's
+  // result effectively never surfaced at all.
+  const [dialog, setDialog] = useState<{
+    title: string;
+    message: string;
+  } | null>(null);
   const [busy, setBusy] = useState(false);
   const [feedVersion, setFeedVersion] = useState<string | null>(null);
   const [calText, setCalText] = useState("");
   const [pendingFit, setPendingFit] = useState<Calibration | null>(null);
   const [playerLine, setPlayerLine] = useState("");
+  const [playState, setPlayState] = useState("idle");
   const [speed, setSpeedState] = useState(1);
   const [builtin, setBuiltin] = useState<SongEntry[]>([]);
   const [builtinTotal, setBuiltinTotal] = useState(0);
@@ -79,11 +271,22 @@ export default function App() {
   const [mineTotal, setMineTotal] = useState(0);
   const [queue, setQueue] = useState<QueueRow[]>([]);
   const [queueMode, setQueueMode] = useState("normal");
+  const [isApp, setIsApp] = useState(false);
+  const [appFeed, setAppFeed] = useState("");
+  const [appLatest, setAppLatest] = useState("");
+  const [fullLib, setFullLib] = useState<SongEntry[] | null>(null);
+  const [pipOn, setPipOn] = useState(false);
+  const [autoSwipe, setAutoSwipe] = useState(false);
+  const [hot, setHot] = useState<{ date: string; rows: SongEntry[] } | null>(
+    null,
+  );
+  const [hotLoaded, setHotLoaded] = useState(false);
   const builtinSearch = useNativeState("");
   const mySearch = useNativeState("");
   const timer = useRef<ReturnType<typeof setInterval> | null>(null);
 
-  const note = (line: string) => setLines((old) => [...old.slice(-11), line]);
+  const showDialog = (title: string, message: string) =>
+    setDialog({ title, message: message || "完成。" });
 
   const step = (label: string, task: () => Promise<string>) => {
     if (busy) {
@@ -91,8 +294,12 @@ export default function App() {
     }
     setBusy(true);
     task()
-      .then(note)
-      .catch((error: Error) => note(`${label}失败：${String(error)}`))
+      .then((message) => {
+        if (message) {
+          showDialog(label, message);
+        }
+      })
+      .catch((error: Error) => showDialog(label, `失败：${String(error)}`))
       .finally(() => setBusy(false));
   };
 
@@ -113,6 +320,91 @@ export default function App() {
         }
       })
       .catch(() => undefined);
+  };
+
+  // App edition only: fetch the full sorted library once (empty
+  // query + a limit above the library size switches the action to
+  // full-list mode); the page then filters locally while typing.
+  const loadFullLib = () => {
+    piano
+      .searchbuiltin({ query: "", limit: 100000 })
+      .then((list) => {
+        if (list) {
+          setFullLib(list.entries);
+          if (list.libtotal) {
+            setLibTotal(list.libtotal);
+          }
+        }
+      })
+      .catch(() => undefined);
+  };
+
+  const HOT_CACHE_KEY = "sky-piano-hot-cache";
+
+  const parseHot = (payload: string) => {
+    const payloadLines = payload.split("\n");
+    const date = payloadLines[0] ?? "";
+    const rows: SongEntry[] = [];
+    for (const line of payloadLines.slice(1)) {
+      const parts = line.split("\t");
+      if (parts.length === 4) {
+        rows.push({
+          id: `b${parts[3]}`,
+          name: `${parts[0]}. ${parts[1]}`,
+          meta: parts[2],
+        });
+      }
+    }
+    return { date, rows };
+  };
+
+  const storeHot = (date: string, rows: SongEntry[]) => {
+    setHot({ date, rows });
+    try {
+      localStorage.setItem(HOT_CACHE_KEY, JSON.stringify({ date, rows }));
+    } catch {
+      // Cache is best-effort.
+    }
+  };
+
+  const loadHot = () => {
+    try {
+      const cached = localStorage.getItem(HOT_CACHE_KEY);
+      if (cached) {
+        const parsed = JSON.parse(cached) as {
+          date: string;
+          rows: SongEntry[];
+        };
+        setHot(parsed);
+      }
+    } catch {
+      // No cache yet.
+    }
+    piano
+      .fetchhot()
+      .then((payload) => {
+        setHotLoaded(true);
+        if (!payload) {
+          return;
+        }
+        const { date, rows } = parseHot(payload);
+        if (rows.length > 0) {
+          storeHot(date, rows);
+        }
+      })
+      .catch(() => setHotLoaded(true));
+  };
+
+  // Adding a song stays quiet on success (the queue entry row on
+  // the main page shows the new count) so a modal never interrupts
+  // browsing; failures still surface as a dialog.
+  const addToQueue = (song: SongEntry) => {
+    piano
+      .queueadd(song.id)
+      .then(() => loadQueue())
+      .catch((error: Error) =>
+        showDialog("加入播放列表", `失败：${String(error)}`),
+      );
   };
 
   const loadMine = (query: string) => {
@@ -147,6 +439,7 @@ export default function App() {
           return;
         }
         setFeedVersion(view.feedVersion);
+        setPlayState(view.state);
         setCalText(view.calText);
         setSpeedState(view.speed);
         const active = view.state === "playing" || view.state === "paused";
@@ -161,10 +454,36 @@ export default function App() {
             : `服务心跳 ${Math.round(view.heartbeatAge / 1000)} 秒前`;
         setPlayerLine(`${stateText(view.state)} · ${playing} · ${age}`);
         if (announce) {
-          note(`状态：${stateText(view.state)}，${playing}，${age}`);
-          for (const entry of view.log) {
-            note(`记录：${entry}`);
-          }
+          showDialog(
+            "当前状态",
+            `状态：${stateText(view.state)}，${playing}，${age}。\n键格校准：${view.calText}`,
+          );
+          // The announce tap doubles as the edition probe: the host
+          // drops APP_EDITION / APP_FEED into the data directory in
+          // the app build and never in the plugin build. Repeated
+          // probes are harmless (same file names every time).
+          (async () => {
+            const dir = dataDirectory;
+            const names: string[] = [];
+            for (const entry of await dir.list()) {
+              names.push(entry.name);
+            }
+            const app = names.includes("APP_EDITION");
+            setIsApp(app);
+            if (app) {
+              loadFullLib();
+              loadHot();
+              piano
+                .getautoswipe()
+                .then((value) => setAutoSwipe(value === "on"))
+                .catch(() => undefined);
+              const feedFile = await dir
+                .file("APP_FEED")
+                .text()
+                .catch(() => "");
+              setAppFeed(feedFile.trim());
+            }
+          })().catch(() => undefined);
         }
       })
       .catch(() => undefined);
@@ -183,6 +502,99 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // Spec item 16: in the app, "check for updates" reads the app
+  // build's own app-update.json (version stamped by the fork CI),
+  // trying the direct GitHub URL first, then the two mirrors.
+  const checkAppUpdate = () =>
+    step("检测更新", async () => {
+      const fallback = `已是最新版（插件 ${VERSION}）`;
+      if (!appFeed) {
+        return fallback;
+      }
+      const http = new Client();
+      const readVersion = async (url: string) => {
+        const response = await http.fetch(url);
+        if (!response.ok) {
+          return null;
+        }
+        const data = (await response.json()) as { version?: string };
+        return data.version ?? null;
+      };
+      const verdict = (version: string) => {
+        setAppLatest(version);
+        return version === appFeed
+          ? `已是最新版（App ${appFeed}）`
+          : `有新版 App ${version}（当前 ${appFeed}），到 SkyAutoPianoApp 的发行版更新`;
+      };
+      // The repo's newest release is usually a daily charts release,
+      // which carries no app-update.json, so the plain
+      // releases/latest shortcut misses it. Resolve the newest
+      // version release through the API and read its file by tag;
+      // fall back to the shortcut below.
+      const apiUrls = [
+        "https://api.github.com/repos/soci-art/SkyAutoPianoApp/releases?per_page=30",
+        "https://gh-proxy.com/https://api.github.com/repos/soci-art/SkyAutoPianoApp/releases?per_page=30",
+      ];
+      for (const apiUrl of apiUrls) {
+        try {
+          const response = await http.fetch(apiUrl);
+          if (!response.ok) {
+            continue;
+          }
+          const releases = (await response.json()) as {
+            tag_name?: string;
+            assets?: { name?: string }[];
+          }[];
+          const target = (releases ?? []).find(
+            (release) =>
+              /^v\d/.test(release.tag_name ?? "") &&
+              (release.assets ?? []).some(
+                (asset) => asset.name === "app-update.json",
+              ),
+          );
+          if (!target?.tag_name) {
+            continue;
+          }
+          const base = `https://github.com/soci-art/SkyAutoPianoApp/releases/download/${target.tag_name}/app-update.json`;
+          for (const url of [
+            base,
+            "https://ghfast.top/" + base,
+            "https://gh-proxy.com/" + base,
+          ]) {
+            try {
+              const version = await readVersion(url);
+              if (version) {
+                return verdict(version);
+              }
+            } catch {
+              // Try the next source.
+            }
+          }
+        } catch {
+          // Try the next API source.
+        }
+      }
+      for (const url of [APP_FEED_URL, ...APP_FEED_MIRRORS]) {
+        try {
+          const version = await readVersion(url);
+          if (version) {
+            return verdict(version);
+          }
+        } catch {
+          // Try the next source.
+        }
+      }
+      return "检测更新失败：更新源暂时访问不了（检查网络后重试）";
+    });
+
+  // Spec item 25: the picture-in-picture switch is an empty shell -
+  // tapping it explains the feature is still experimental and the
+  // switch stays off (0.3.2: the explanation is a dialog).
+  const pipTap = () => {
+    setPipOn(false);
+    showDialog("画中画", "画中画还在试验阶段，做好了会在更新里说明。");
+  };
+
   const setSpeed = (value: number) => {
     if (busy) {
       return;
@@ -190,20 +602,21 @@ export default function App() {
     setBusy(true);
     piano
       .setspeed(value.toFixed(2))
-      .then((message) => {
-        if (message) {
-          note(message);
-        }
+      .then(() => {
+        // 0.4.0: the segmented control / stepper already shows the
+        // new speed, so success stays silent; failures still dialog.
         refreshStatus(false);
       })
-      .catch((error: Error) => note(`变速失败：${String(error)}`))
+      .catch((error: Error) => showDialog("变速", `失败：${String(error)}`))
       .finally(() => setBusy(false));
   };
 
   return (
     <Host style={{ flex: 1 }}>
       <NavigationStack>
-        <List modifiers={[navigationTitle(strings.title)]}>
+        <List
+          modifiers={[navigationTitle(strings.title), padding({ bottom: 84 })]}
+        >
           <Section>
             <NavigationLink value="tutorial">
               <Text>{strings.tutorial}</Text>
@@ -216,22 +629,74 @@ export default function App() {
               isOn={service.enabled}
               onIsOnChange={(enabled) => service.setEnabled(enabled)}
             />
-            <Text>
-              {strings.player}：
-              {service.status === "running"
-                ? "运行中"
-                : service.status === "failed"
-                  ? `启动失败${service.error ? `：${service.error}` : ""}`
-                  : service.enabled
-                    ? "已开启"
-                    : "未开启（先打开上面的开关）"}
-            </Text>
-            <Text>{playerLine || "状态读取中…"}</Text>
-            <Text>键格校准：{calText || "读取中…"}</Text>
-            <Button
+            <StatusRow
+              dot={
+                service.status === "failed"
+                  ? RED
+                  : service.status === "running" || service.enabled
+                    ? GREEN
+                    : GRAY
+              }
+              label="服务状态"
+              value={
+                service.status === "running"
+                  ? "运行中"
+                  : service.status === "failed"
+                    ? `启动失败${service.error ? `：${service.error}` : ""}`
+                    : service.enabled
+                      ? "已开启"
+                      : "未开启"
+              }
+            />
+            <Alert
+              title={dialog?.title ?? ""}
+              isPresented={dialog !== null}
+              onIsPresentedChange={(presented) => {
+                if (!presented) {
+                  setDialog(null);
+                }
+              }}
+            >
+              <Alert.Trigger>
+                <HStack spacing={8}>
+                  <Text
+                    modifiers={[
+                      foregroundStyle(
+                        playState === "playing"
+                          ? GREEN
+                          : playState === "paused"
+                            ? ORANGE
+                            : GRAY,
+                      ),
+                      font({ weight: "bold", size: 13 }),
+                    ]}
+                  >
+                    ●
+                  </Text>
+                  <Text>{playerLine || "状态读取中…"}</Text>
+                </HStack>
+              </Alert.Trigger>
+              <Alert.Actions>
+                <Button
+                  label="好"
+                  role="cancel"
+                  onPress={() => setDialog(null)}
+                />
+              </Alert.Actions>
+              <Alert.Message>
+                <Text>{dialog?.message ?? ""}</Text>
+              </Alert.Message>
+            </Alert>
+            <StatusRow
+              dot={calText && !calText.startsWith("未识别") ? GREEN : ORANGE}
+              label="键格校准"
+              value={calText || "读取中…"}
+            />
+            <BlockButton
+              primary
               label={strings.detect}
               onPress={() =>
-                step("识别", async () => {
+                step("识别按键位置", async () => {
                   const result = await piano.recognize();
                   if (!result) {
                     return "识别失败，没有返回结果——先回游戏确认 15 个键完整显示在屏幕上，再回来重试。";
@@ -242,7 +707,8 @@ export default function App() {
               }
             />
             {pendingFit ? (
-              <Button
+              <BlockButton
+                primary
                 label={`保存识别到的坐标（${pendingFit.x0}/${pendingFit.y0}/${pendingFit.dx}/${pendingFit.dy}）`}
                 onPress={() =>
                   step("保存校准", async () => {
@@ -255,15 +721,15 @@ export default function App() {
               />
             ) : null}
             {pendingFit ? (
-              <Button
+              <BlockButton
                 label="丢弃这次识别"
                 onPress={() => {
                   setPendingFit(null);
-                  note("已丢弃这次识别结果，坐标没改。");
+                  showDialog("识别按键位置", "已丢弃这次识别结果，坐标没改。");
                 }}
               />
             ) : null}
-            <Text>
+            <Text modifiers={[foregroundStyle(GRAY), font({ size: 13 })]}>
               {strings.currentVersion}：{VERSION}
               {feedVersion
                 ? feedVersion === VERSION
@@ -271,18 +737,22 @@ export default function App() {
                   : `（仓库有 ${feedVersion}，去 Swipt 的仓库更新）`
                 : ""}
             </Text>
-            <Button label="刷新状态" onPress={() => refreshStatus(true)} />
-            <Button
-              label={strings.update}
-              onPress={() => step("检测更新", () => piano.checkupdate())}
-            />
-            {lines.map((line, index) => (
-              <Text key={index}>{line}</Text>
-            ))}
+            <HStack spacing={10}>
+              <BlockButton label="刷新状态" onPress={() => refreshStatus(true)} />
+              {isApp ? (
+                <BlockButton label={strings.update} onPress={checkAppUpdate} />
+              ) : (
+                <BlockButton
+                  label={strings.update}
+                  onPress={() => step("检测更新", () => piano.checkupdate())}
+                />
+              )}
+            </HStack>
           </Section>
 
           <Section title={strings.importTitle}>
-            <Button
+            <BlockButton
+              primary
               label={strings.clipboard}
               onPress={() =>
                 step("剪贴板导入", async () => {
@@ -292,7 +762,7 @@ export default function App() {
                 })
               }
             />
-            <Button
+            <BlockButton
               label={strings.file}
               onPress={() =>
                 step("文件导入", async () => {
@@ -306,16 +776,28 @@ export default function App() {
 
           <Section title={strings.library}>
             <NavigationLink value="builtinlib">
-              <Text>
-                {strings.builtin}（{libTotal || 1623} 首）
-              </Text>
+              <EntryRow
+                glyph="乐"
+                color="#0A84FF"
+                label={strings.builtin}
+                value={isApp ? undefined : `${libTotal || 1623} 首`}
+              />
             </NavigationLink>
+            {isApp ? (
+              <NavigationLink value="hotpage">
+                <EntryRow glyph="热" color="#FF375F" label="热门歌曲" />
+              </NavigationLink>
+            ) : null}
             <NavigationLink value="minelib">
-              <Text>
-                {strings.library}（{mineTotal} 首）
-              </Text>
+              <EntryRow
+                glyph="我"
+                color="#BF5AF2"
+                label={strings.library}
+                value={`${mineTotal} 首`}
+              />
             </NavigationLink>
-            <Button
+            <BlockButton
+              primary
               label={strings.shuffle}
               onPress={() =>
                 step("随机播放", async () => {
@@ -330,45 +812,144 @@ export default function App() {
 
           <Section title="播放">
             <NavigationLink value="queuepage">
-              <Text>
-                {queueMode === "shuffle"
-                  ? `播放列表（随机列表${nowPlaying ? ` · 播放中：《${nowPlaying}》` : ""}）`
-                  : `播放列表（${queue.length} 首${nowPlaying ? ` · 播放中：《${nowPlaying}》` : ""}）`}
-              </Text>
+              <EntryRow
+                glyph="列"
+                color="#30D158"
+                label="播放列表"
+                value={
+                  nowPlaying
+                    ? "播放中"
+                    : queueMode === "shuffle"
+                      ? "随机列表"
+                      : `${queue.length} 首`
+                }
+              />
             </NavigationLink>
-            <Button
+            <BlockButton
+              primary
               label={strings.play}
               onPress={() => step("播放", () => piano.play())}
             />
-            <Button
+            <BlockButton
               label="停止"
               onPress={() => step("停止", () => piano.stop())}
             />
           </Section>
 
           <Section title={strings.speed}>
-            <Text>当前速度：{speed.toFixed(2)}×（下一首开始生效）</Text>
-            <Button label="0.8×" onPress={() => setSpeed(0.8)} />
-            <Button label="1.0×" onPress={() => setSpeed(1)} />
-            <Button label="1.25×" onPress={() => setSpeed(1.25)} />
-            <Button
-              label="自定义 −0.05"
-              onPress={() => setSpeed(Math.max(0.5, speed - 0.05))}
+            <Picker
+              selection={
+                speed === 0.8 ? 0 : speed === 1 ? 1 : speed === 1.25 ? 2 : null
+              }
+              onSelectionChange={(index) => {
+                const value = [0.8, 1, 1.25][index as number];
+                if (value) {
+                  setSpeed(value);
+                }
+              }}
+              modifiers={[pickerStyle("segmented")]}
+            >
+              <Text modifiers={[tag(0)]}>慢 0.8×</Text>
+              <Text modifiers={[tag(1)]}>原速 1.0×</Text>
+              <Text modifiers={[tag(2)]}>快 1.25×</Text>
+            </Picker>
+            <Stepper
+              label={`自定义速度 ${speed.toFixed(2)}×`}
+              value={Math.round(speed * 100)}
+              step={5}
+              min={50}
+              max={200}
+              onValueChange={(value) => setSpeed(value / 100)}
             />
-            <Button
-              label="自定义 +0.05"
-              onPress={() => setSpeed(Math.min(2, speed + 0.05))}
+            <Text modifiers={[foregroundStyle(GRAY), font({ size: 13 })]}>
+              速度从下一首开始生效。
+            </Text>
+          </Section>
+
+          <Section title="画中画">
+            <Toggle
+              label="画中画"
+              isOn={pipOn}
+              onIsOnChange={(on) => {
+                if (on) {
+                  pipTap();
+                } else {
+                  setPipOn(false);
+                }
+              }}
+            />
+            <Text>
+              弹琴时切到游戏，屏幕角落会留一个小窗，显示正在弹的歌名、进度和下一首。做好之前先放个开关在这里，点了会说明情况。
+            </Text>
+          </Section>
+
+          <Section title="通知防误触">
+            <Text>
+              弹琴时如果来了通知横幅、或者切出了光遇，播放会立刻暂停，不会点错。第一次点开始播放时会提醒你先开专注模式（只提醒一次）。
+            </Text>
+            <Toggle
+              label="自动滑掉通知并继续"
+              isOn={autoSwipe}
+              onIsOnChange={(on) => {
+                setAutoSwipe(on);
+                piano.setautoswipe(on ? "on" : "off").catch(() => undefined);
+              }}
             />
           </Section>
 
           <Section title={strings.dot}>
             <Text>{strings.dotBody}</Text>
-            <Button label={strings.back} onPress={exit} />
+            {isApp ? (
+              <>
+                <BlockButton
+                  primary
+                  label="自动添加快捷指令（需已配对）"
+                  onPress={() =>
+                    step("自动添加", async () => {
+                      const a = await piano.addshortcut("pauseresume");
+                      const b = await piano.addshortcut("next");
+                      const c = await piano.addshortcut("stop");
+                      return [a, b, c].filter(Boolean).join("；");
+                    })
+                  }
+                />
+                <BlockButton
+                  label="添加「暂停/继续」"
+                  onPress={() =>
+                    step("添加快捷指令", () => piano.addshortcut("pauseresume"))
+                  }
+                />
+                <BlockButton
+                  label="添加「下一首」"
+                  onPress={() =>
+                    step("添加快捷指令", () => piano.addshortcut("next"))
+                  }
+                />
+                <BlockButton
+                  label="添加「停止播放」"
+                  onPress={() =>
+                    step("添加快捷指令", () => piano.addshortcut("stop"))
+                  }
+                />
+                <Text>
+                  绑定路径：设置 → 辅助功能 → 触控 → 辅助触控 → 自定义操作（单点＝暂停/继续、轻点两下＝下一首、长按＝停止）。
+                </Text>
+                <BlockButton
+                  label="自动前往辅助触控（需已配对）"
+                  onPress={() =>
+                    step("自动设置", () => piano.gotoassistive())
+                  }
+                />
+              </>
+            ) : null}
+            <BlockButton label={strings.back} onPress={exit} />
           </Section>
         </List>
 
         <NavigationDestination value="tutorial">
-          <List modifiers={[navigationTitle(strings.tutorial)]}>
+          <List
+            modifiers={[navigationTitle(strings.tutorial), padding({ bottom: 84 })]}
+          >
             <Section title="准备">
               <Text>
                 1. 打开 LocalDevVPN，确认 Swipt 已连接；回到本页打开「播放服务」开关。
@@ -411,64 +992,115 @@ export default function App() {
         </NavigationDestination>
 
         <NavigationDestination value="builtinlib">
-          <List modifiers={[navigationTitle(strings.builtin)]}>
-            <Section>
-              <TextField placeholder="搜索歌名或作者" text={builtinSearch} />
-              <Button
-                label="搜索"
-                onPress={() => loadBuiltin(builtinSearch.value)}
-              />
-              <Text>{strings.builtinHint}</Text>
-            </Section>
-            {searched ? (
-              <Section title={`搜索「${searched}」 · 共 ${builtinTotal} 首`}>
-                {builtin.length === 0 ? (
-                  <Text>没搜到——换个歌名或作者试试。</Text>
-                ) : null}
-                {builtin.map((song) => (
-                  <Button
-                    key={song.id}
-                    label={`《${song.name}》 ${song.meta}`}
-                    onPress={() =>
-                      step("加入队列", async () => {
-                        const message = await piano.queueadd(song.id);
-                        loadQueue();
-                        return message ?? "";
-                      })
-                    }
-                  />
-                ))}
+          {isApp ? (
+            <List
+              modifiers={[navigationTitle(strings.builtin), padding({ bottom: 84 })]}
+            >
+              <Section>
+                <TextField
+                  placeholder={`搜索歌名（共 ${libTotal || 1623} 首）`}
+                  text={builtinSearch}
+                />
+                <Text modifiers={[foregroundStyle(GRAY), font({ size: 13 })]}>
+                  按歌名首字母排好了，上下滑就能翻完整曲库；搜索只是筛选。
+                </Text>
               </Section>
-            ) : null}
-            <Section>
-              <Button
-                label={strings.builtinCheck}
-                onPress={() =>
-                  step("检测曲库更新", () => piano.checklibupdate())
-                }
-              />
-            </Section>
-          </List>
+              {fullLib === null ? (
+                <Section>
+                  <Text>曲库加载中…</Text>
+                </Section>
+              ) : (
+                (() => {
+                  const q = builtinSearch.value.trim().toLowerCase();
+                  const shown = q
+                    ? fullLib.filter((song) =>
+                        song.name.toLowerCase().includes(q),
+                      )
+                    : fullLib;
+                  if (shown.length === 0) {
+                    return (
+                      <Section>
+                        <Text>没找到这首歌——换个歌名试试。</Text>
+                      </Section>
+                    );
+                  }
+                  const groups = new Map<string, SongEntry[]>();
+                  for (const song of shown) {
+                    const key = song.section ?? "#";
+                    const bucket = groups.get(key);
+                    if (bucket) {
+                      bucket.push(song);
+                    } else {
+                      groups.set(key, [song]);
+                    }
+                  }
+                  return [...groups.entries()].map(([letter, songs]) => (
+                    <Section key={letter} title={letter}>
+                      {songs.map((song) => songRow(song, addToQueue))}
+                    </Section>
+                  ));
+                })()
+              )}
+              <Section>
+                <Text modifiers={[foregroundStyle(GRAY), font({ size: 13 })]}>{`全部 ${libTotal || 1623} 首 · 点右边的＋加入播放列表`}</Text>
+              </Section>
+              <Section>
+                <BlockButton
+                  label={strings.builtinCheck}
+                  onPress={() =>
+                    step("检测曲库更新", () => piano.checklibupdate())
+                  }
+                />
+              </Section>
+            </List>
+          ) : (
+            <List
+              modifiers={[navigationTitle(strings.builtin), padding({ bottom: 84 })]}
+            >
+              <Section>
+                <TextField placeholder="搜索歌名或作者" text={builtinSearch} />
+                <BlockButton
+                  primary
+                  label="搜索"
+                  onPress={() => loadBuiltin(builtinSearch.value)}
+                />
+                <Text>{strings.builtinHint}</Text>
+              </Section>
+              {searched ? (
+                <Section title={`搜索「${searched}」 · 共 ${builtinTotal} 首`}>
+                  {builtin.length === 0 ? (
+                    <Text>没搜到——换个歌名或作者试试。</Text>
+                  ) : null}
+                  {builtin.map((song) => songRow(song, addToQueue))}
+                </Section>
+              ) : null}
+              <Section>
+                <BlockButton
+                  label={strings.builtinCheck}
+                  onPress={() =>
+                    step("检测曲库更新", () => piano.checklibupdate())
+                  }
+                />
+              </Section>
+            </List>
+          )}
         </NavigationDestination>
 
         <NavigationDestination value="minelib">
-          <List modifiers={[navigationTitle(strings.library)]}>
+          <List
+            modifiers={[navigationTitle(strings.library), padding({ bottom: 84 })]}
+          >
             <Section title={`${strings.library} · ${mineTotal} 首`}>
               <TextField placeholder="搜索我的歌曲" text={mySearch} />
-              <Button label="搜索" onPress={() => loadMine(mySearch.value)} />
+              <BlockButton
+                primary
+                label="搜索"
+                onPress={() => loadMine(mySearch.value)}
+              />
               {mine.length === 0 ? <Text>{strings.libraryEmpty}</Text> : null}
               {mine.map((song) => (
                 <SwipeActions key={song.id}>
-                  <Button
-                    label={`《${song.name}》 ${song.meta}（点＝加入队列）`}
-                    onPress={() =>
-                      step("加入队列", async () => {
-                        const message = await piano.queueadd(song.id);
-                        loadQueue();
-                        return message ?? "";
-                      })
-                    }
-                  />
+                  {songRow(song, addToQueue)}
                   <SwipeActions.Actions edge="trailing">
                     <Button
                       label="删除"
@@ -487,8 +1119,54 @@ export default function App() {
           </List>
         </NavigationDestination>
 
+        <NavigationDestination value="hotpage">
+          <List
+            modifiers={[navigationTitle("热门歌曲"), padding({ bottom: 84 })]}
+          >
+            <Section>
+              <Text>网易云、QQ 音乐、酷狗、汽水四家的热歌榜合在一起，只留下曲库里有的歌。榜单每天更新。</Text>
+              <BlockButton
+                primary
+                label="刷新榜单"
+                onPress={() =>
+                  step("热门歌曲", async () => {
+                    const payload = await piano.fetchhot();
+                    setHotLoaded(true);
+                    if (!payload) {
+                      return "榜单没拉到——检查网络后重试。";
+                    }
+                    const { date, rows } = parseHot(payload);
+                    if (rows.length === 0) {
+                      return "榜单拉到了，但曲库里暂时没有榜上的歌。";
+                    }
+                    storeHot(date, rows);
+                    return `榜单已刷新：四榜整合，曲库里有 ${rows.length} 首${date ? `（榜单日期 ${date}）` : ""}。`;
+                  })
+                }
+              />
+            </Section>
+            {hot ? (
+              <Section
+                title={`四榜整合 · 曲库里有 ${hot.rows.length} 首${hot.date ? ` · ${hot.date}` : ""}`}
+              >
+                {hot.rows.map((song) => songRow(song, addToQueue))}
+              </Section>
+            ) : (
+              <Section>
+                <Text>
+                  {hotLoaded
+                    ? "榜单还没拉到——检查网络后点上面的刷新。"
+                    : "榜单加载中…"}
+                </Text>
+              </Section>
+            )}
+          </List>
+        </NavigationDestination>
+
         <NavigationDestination value="queuepage">
-          <List modifiers={[navigationTitle("播放列表")]}>
+          <List
+            modifiers={[navigationTitle("播放列表"), padding({ bottom: 84 })]}
+          >
             <Section
               title={
                 queueMode === "shuffle"
@@ -527,11 +1205,39 @@ export default function App() {
               >
                 {({ item: song, index }) => (
                   <SwipeActions>
-                    <LabeledContent
-                      label={`${index + 1}. 《${song.name}》 ${song.meta}${nowPlaying && queuePos === index + 1 ? " · 播放中" : ""}`}
-                    >
-                      <Text>≡</Text>
-                    </LabeledContent>
+                    <HStack spacing={10}>
+                      <Text
+                        modifiers={[foregroundStyle(GRAY), font({ size: 14 })]}
+                      >
+                        {`${index + 1}`}
+                      </Text>
+                      <VStack alignment="leading" spacing={2}>
+                        <Text modifiers={[font({ weight: "semibold", size: 16 })]}>
+                          {song.name}
+                        </Text>
+                        <Text
+                          modifiers={[foregroundStyle(GRAY), font({ size: 13 })]}
+                        >
+                          {song.meta}
+                        </Text>
+                      </VStack>
+                      <Spacer />
+                      {nowPlaying && queuePos === index + 1 ? (
+                        <Text
+                          modifiers={[
+                            foregroundStyle(GREEN),
+                            font({ weight: "bold", size: 13 }),
+                          ]}
+                        >
+                          播放中
+                        </Text>
+                      ) : null}
+                      <Text
+                        modifiers={[foregroundStyle(GRAY), font({ size: 18 })]}
+                      >
+                        ≡
+                      </Text>
+                    </HStack>
                     <SwipeActions.Actions edge="trailing">
                       <Button
                         label="删除"
@@ -552,7 +1258,8 @@ export default function App() {
               </ListForEach>
             </Section>
             <Section>
-              <Button
+              <BlockButton
+                danger
                 label="清空队列"
                 onPress={() =>
                   step("清空队列", async () => {
