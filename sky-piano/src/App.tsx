@@ -56,8 +56,18 @@ const strings: typeof locales.en = Object.assign(
 
 const piano = actions<typeof extension>();
 
-const VERSION = "0.4.5";
+const VERSION = "0.4.6";
 const LIST_LIMIT = 30;
+
+// Grace's fixed source order for every GitHub request (set by her
+// on 2026-11-12, locked on 2026-11-22, the same order the engine
+// and her other projects use): her own accelerator domain first,
+// gh-proxy.com second, direct GitHub only as the fallback.
+const ghSources = (url: string): string[] => [
+  "https://gh.86419753.xyz/" + url,
+  "https://gh-proxy.com/" + url,
+  url,
+];
 
 // Edition split (spec items 16/21): inside the standalone app the
 // bundled package carries an APP_EDITION marker in its data
@@ -66,10 +76,7 @@ const LIST_LIMIT = 30;
 // editions share this one source file.
 const APP_FEED_URL =
   "https://github.com/soci-art/SkyAutoPianoApp/releases/latest/download/app-update.json";
-const APP_FEED_MIRRORS = [
-  "https://ghfast.top/" + APP_FEED_URL,
-  "https://gh-proxy.com/" + APP_FEED_URL,
-];
+const APP_FEED_SOURCES = ghSources(APP_FEED_URL);
 
 
 interface SongEntry {
@@ -82,6 +89,8 @@ interface SongEntry {
 interface QueueRow {
   name: string;
   meta: string;
+  /** Per-song speed gear from queueview: 0 = follow the global speed. */
+  gear: number;
 }
 
 const stateText = (state: string) =>
@@ -294,7 +303,14 @@ export default function App() {
   const [busy, setBusy] = useState(false);
   const [feedVersion, setFeedVersion] = useState<string | null>(null);
   const [calText, setCalText] = useState("");
+  // Calibration completeness (engine 0.4.5 status fields): only a
+  // calibration whose record says all 15 keys were truly measured
+  // counts as "recognized"; older saves carry no record (null).
+  const [calibratedFlag, setCalibratedFlag] = useState(false);
+  const [calFound, setCalFound] = useState<number | null>(null);
+  const [calMissing, setCalMissing] = useState<number[]>([]);
   const [pendingFit, setPendingFit] = useState<Calibration | null>(null);
+  const [pendingFoundKeys, setPendingFoundKeys] = useState<number[]>([]);
   const [playerLine, setPlayerLine] = useState("");
   const [playState, setPlayState] = useState("idle");
   const [speed, setSpeedState] = useState(1);
@@ -527,6 +543,9 @@ export default function App() {
         setFeedVersion(view.feedVersion);
         setPlayState(view.state);
         setCalText(view.calText);
+        setCalibratedFlag(view.calibrated);
+        setCalFound(view.calFound);
+        setCalMissing(view.calMissing ?? []);
         setSpeedState(view.speed);
         const active = view.state === "playing" || view.state === "paused";
         setNowPlaying(active ? view.song : "");
@@ -615,10 +634,9 @@ export default function App() {
       // releases/latest shortcut misses it. Resolve the newest
       // version release through the API and read its file by tag;
       // fall back to the shortcut below.
-      const apiUrls = [
+      const apiUrls = ghSources(
         "https://api.github.com/repos/soci-art/SkyAutoPianoApp/releases?per_page=30",
-        "https://gh-proxy.com/https://api.github.com/repos/soci-art/SkyAutoPianoApp/releases?per_page=30",
-      ];
+      );
       for (const apiUrl of apiUrls) {
         try {
           const response = await http.fetch(apiUrl);
@@ -640,11 +658,7 @@ export default function App() {
             continue;
           }
           const base = `https://github.com/soci-art/SkyAutoPianoApp/releases/download/${target.tag_name}/app-update.json`;
-          for (const url of [
-            base,
-            "https://ghfast.top/" + base,
-            "https://gh-proxy.com/" + base,
-          ]) {
+          for (const url of ghSources(base)) {
             try {
               const update = await readUpdate(url);
               if (update) {
@@ -658,7 +672,7 @@ export default function App() {
           // Try the next API source.
         }
       }
-      for (const url of [APP_FEED_URL, ...APP_FEED_MIRRORS]) {
+      for (const url of APP_FEED_SOURCES) {
         try {
           const update = await readUpdate(url);
           if (update) {
@@ -772,10 +786,34 @@ export default function App() {
               </Alert.Message>
             </Alert>
             <StatusRow
-              dot={calText && !calText.startsWith("未识别") ? GREEN : ORANGE}
+              dot={
+                calibratedFlag && calFound !== null && calFound >= 15
+                  ? GREEN
+                  : ORANGE
+              }
               label="键格校准"
-              value={calText || "读取中…"}
+              value={
+                !calText
+                  ? "读取中…"
+                  : !calibratedFlag
+                    ? calText
+                    : calFound === null
+                      ? "已保存 · 完整度未验证"
+                      : calFound >= 15
+                        ? "已识别 · 15/15"
+                        : `识别不完整 · 缺 ${calMissing.length} 个`
+              }
             />
+            {calibratedFlag && calFound === null ? (
+              <Text modifiers={[foregroundStyle(GRAY), font({ size: 13 })]}>
+                这个校准是以前存的，没记完整度——重新识别一次并保存，就能确认是不是 15 个键全识别到了。
+              </Text>
+            ) : null}
+            {calibratedFlag && calFound !== null && calFound < 15 ? (
+              <Text modifiers={[foregroundStyle(GRAY), font({ size: 13 })]}>
+                {`没识别到：第 ${calMissing.join("、")} 键。重新识别一次可以补上。`}
+              </Text>
+            ) : null}
             <BlockButton
               primary
               label={strings.detect}
@@ -786,6 +824,7 @@ export default function App() {
                     return "识别失败，没有返回结果——先回游戏确认 15 个键完整显示在屏幕上，再回来重试。";
                   }
                   setPendingFit(result.fit);
+                  setPendingFoundKeys(result.foundKeys ?? []);
                   return result.text;
                 })
               }
@@ -796,8 +835,15 @@ export default function App() {
                 label={`保存识别到的坐标（${pendingFit.x0}/${pendingFit.y0}/${pendingFit.dx}/${pendingFit.dy}）`}
                 onPress={() =>
                   step("保存校准", async () => {
-                    const message = await piano.savecal(pendingFit);
+                    // Carry the truly measured keys along so the
+                    // saved record holds its completeness (0.4.5);
+                    // without them the save stays "unverified".
+                    const message = await piano.savecal({
+                      ...pendingFit,
+                      foundKeys: pendingFoundKeys,
+                    });
                     setPendingFit(null);
+                    setPendingFoundKeys([]);
                     refreshStatus(false);
                     return message ?? "已保存";
                   })
@@ -809,6 +855,7 @@ export default function App() {
                 label="丢弃这次识别"
                 onPress={() => {
                   setPendingFit(null);
+                  setPendingFoundKeys([]);
                   showDialog("识别按键位置", "已丢弃这次识别结果，坐标没改。");
                 }}
               />
@@ -1013,7 +1060,11 @@ export default function App() {
                       const a = await piano.addshortcut("pauseresume");
                       const b = await piano.addshortcut("next");
                       const c = await piano.addshortcut("stop");
-                      return [a, b, c].filter(Boolean).join("；");
+                      // While the import links are unready, all
+                      // three replies are the same sentence — say
+                      // it once, not three times (same fix as the
+                      // native side).
+                      return [...new Set([a, b, c].filter(Boolean))].join("；");
                     })
                   }
                 />
@@ -1319,39 +1370,73 @@ export default function App() {
               >
                 {({ item: song, index }) => (
                   <SwipeActions>
-                    <HStack spacing={10}>
-                      <Text
-                        modifiers={[foregroundStyle(GRAY), font({ size: 14 })]}
-                      >
-                        {`${index + 1}`}
-                      </Text>
-                      <VStack alignment="leading" spacing={2}>
-                        <Text modifiers={[font({ weight: "semibold", size: 16 })]}>
-                          {song.name}
-                        </Text>
+                    <VStack alignment="leading" spacing={6}>
+                      <HStack spacing={10}>
                         <Text
-                          modifiers={[foregroundStyle(GRAY), font({ size: 13 })]}
+                          modifiers={[foregroundStyle(GRAY), font({ size: 14 })]}
                         >
-                          {song.meta}
+                          {`${index + 1}`}
                         </Text>
-                      </VStack>
-                      <Spacer />
-                      {nowPlaying && queuePos === index + 1 ? (
+                        <VStack alignment="leading" spacing={2}>
+                          <Text modifiers={[font({ weight: "semibold", size: 16 })]}>
+                            {song.name}
+                          </Text>
+                          <Text
+                            modifiers={[foregroundStyle(GRAY), font({ size: 13 })]}
+                          >
+                            {song.meta}
+                          </Text>
+                        </VStack>
+                        <Spacer />
+                        {nowPlaying && queuePos === index + 1 ? (
+                          <Text
+                            modifiers={[
+                              foregroundStyle(GREEN),
+                              font({ weight: "bold", size: 13 }),
+                            ]}
+                          >
+                            播放中
+                          </Text>
+                        ) : null}
                         <Text
-                          modifiers={[
-                            foregroundStyle(GREEN),
-                            font({ weight: "bold", size: 13 }),
-                          ]}
+                          modifiers={[foregroundStyle(GRAY), font({ size: 18 })]}
                         >
-                          播放中
+                          ≡
                         </Text>
-                      ) : null}
-                      <Text
-                        modifiers={[foregroundStyle(GRAY), font({ size: 18 })]}
+                      </HStack>
+                      <Picker
+                        selection={
+                          song.gear === 0.8
+                            ? 1
+                            : song.gear === 1
+                              ? 2
+                              : song.gear === 1.25
+                                ? 3
+                                : 0
+                        }
+                        onSelectionChange={(sel) => {
+                          const gear = [0, 0.8, 1, 1.25][sel as number];
+                          if (gear === undefined || gear === song.gear) {
+                            return;
+                          }
+                          piano
+                            .queuesetgear({ index, gear })
+                            .then((view) => {
+                              if (view) {
+                                setQueue(view.entries);
+                                setQueueMode(view.mode ?? "normal");
+                              }
+                            })
+                            .catch(() => undefined);
+                        }}
+                        modifiers={[pickerStyle("segmented")]}
                       >
-                        ≡
-                      </Text>
-                    </HStack>
+                        <Text modifiers={[tag(0)]}>全局</Text>
+                        <Text modifiers={[tag(1)]}>慢</Text>
+                        <Text modifiers={[tag(2)]}>原速</Text>
+                        <Text modifiers={[tag(3)]}>快</Text>
+                      </Picker>
+                    </VStack>
                     <SwipeActions.Actions edge="trailing">
                       <Button
                         label="删除"
@@ -1370,22 +1455,6 @@ export default function App() {
                   </SwipeActions>
                 )}
               </ListForEach>
-            </Section>
-            <Section>
-              <BlockButton
-                danger
-                label="清除播放列表"
-                onPress={() =>
-                  step("清除播放列表", async () => {
-                    const view = await piano.queueclear();
-                    if (view) {
-                      setQueue(view.entries);
-                      setQueueMode(view.mode ?? "normal");
-                    }
-                    return "播放列表已清空";
-                  })
-                }
-              />
             </Section>
             <BottomSpacer />
           </List>

@@ -128,15 +128,22 @@ import {
  * confirm-before-save gate, dual update checks over the mirrors.
  */
 
-const VERSION = "0.4.5";
+const VERSION = "0.4.6";
 const FEED_URL =
   "https://github.com/soci-art/SkyAutoPianoSub/releases/latest/download/swiplets.json";
 const HOT_URL =
   "https://github.com/soci-art/SkyAutoPianoApp/releases/latest/download/hot.json";
-const FEED_MIRRORS = [
-  "https://ghfast.top/" + FEED_URL,
-  "https://gh-proxy.com/" + FEED_URL,
+// Grace's fixed source order for every GitHub request (set by her
+// on 2026-11-12, locked on 2026-11-22, the same order the app and
+// her other projects use): her own accelerator domain first,
+// gh-proxy.com second, direct GitHub only as the fallback. One
+// source failing moves to the next; the order never changes.
+const ghSources = (url: string): string[] => [
+  "https://gh.86419753.xyz/" + url,
+  "https://gh-proxy.com/" + url,
+  url,
 ];
+const FEED_SOURCES = ghSources(FEED_URL);
 
 
 // Resolve a file from the newest release whose tag starts with a
@@ -151,7 +158,7 @@ const fetchReleaseJson = async (
   signal?: AbortSignal,
 ): Promise<unknown> => {
   const api = `https://api.github.com/repos/${repo}/releases?per_page=30`;
-  for (const apiUrl of [api, "https://gh-proxy.com/" + api]) {
+  for (const apiUrl of ghSources(api)) {
     try {
       const response = await http.fetch(apiUrl, { signal });
       if (!response.ok) {
@@ -170,11 +177,7 @@ const fetchReleaseJson = async (
         continue;
       }
       const base = `https://github.com/${repo}/releases/download/${target.tag_name}/${fileName}`;
-      for (const url of [
-        base,
-        "https://ghfast.top/" + base,
-        "https://gh-proxy.com/" + base,
-      ]) {
+      for (const url of ghSources(base)) {
         try {
           const fileResponse = await http.fetch(url, { signal });
           if (fileResponse.ok) {
@@ -1307,14 +1310,14 @@ const runService = async (signal: AbortSignal): Promise<void> => {
 };
 
 // ---------------------------------------------------------------------------
-// Update checks: direct GitHub first, then the domestic mirrors.
+// Update checks: Grace's fixed source order (see ghSources above).
 // ---------------------------------------------------------------------------
 
 const remoteFeedVersion = async (
   signal: AbortSignal,
 ): Promise<string | null> => {
   const http = new Client();
-  for (const url of [FEED_URL, ...FEED_MIRRORS]) {
+  for (const url of FEED_SOURCES) {
     try {
       const response = await http.fetch(url, { signal });
       if (!response.ok) {
@@ -1829,12 +1832,7 @@ export default defineExtension({
         if (chart) {
           return format(chart);
         }
-        const urls = [
-          HOT_URL,
-          "https://ghfast.top/" + HOT_URL,
-          "https://gh-proxy.com/" + HOT_URL,
-        ];
-        for (const url of urls) {
+        for (const url of ghSources(HOT_URL)) {
           try {
             const response = await http.fetch(url, { signal });
             if (!response.ok) {
