@@ -10,7 +10,11 @@ import {
   keyPoint,
   type Calibration,
 } from "./keys";
-import { readCalibration, writeCalibration } from "./storage";
+import {
+  readCalibration,
+  writeCalibration,
+  writeCalibrationRecord,
+} from "./storage";
 import { landscapeSize, launchSky } from "./sky";
 
 /**
@@ -32,6 +36,14 @@ interface GridFit {
   synthKeys: number[];
   /** How many of the matched candidates carry an inner symbol. */
   paired: number;
+  /**
+   * 0-based key indexes claimed by a real (non-synthetic)
+   * candidate (0.4.5). Together with synthKeys this says, per key,
+   * whether the position was measured, inferred, or not found at
+   * all — the completeness the status line and the save path
+   * report, without touching the fit itself.
+   */
+  realKeys: number[];
 }
 
 interface PoolEntry {
@@ -253,6 +265,12 @@ const fitLattice = (
     if (found < 10) {
       return;
     }
+    const realKeys: number[] = [];
+    matched.forEach((entry, key) => {
+      if (entry) {
+        realKeys.push(key);
+      }
+    });
     if (sizeConsistency(matched) < 0.8) {
       return;
     }
@@ -268,7 +286,7 @@ const fitLattice = (
         paired === current.paired &&
         distToPrior(cal) < distToPrior(current.cal))
     ) {
-      state.best = { cal, found, realFound: found, synthKeys: [], paired };
+      state.best = { cal, found, realFound: found, synthKeys: [], paired, realKeys };
     }
   };
   // (a) local search around the prior. Steps and windows are screen
@@ -386,12 +404,19 @@ const fitLattice = (
   const refinedMatched = matchCells(pool, refined, tolX, tolY);
   const refinedFound = countMatched(refinedMatched);
   if (refinedFound >= winner.found && sizeConsistency(refinedMatched) >= 0.8) {
+    const realKeys: number[] = [];
+    refinedMatched.forEach((entry, key) => {
+      if (entry) {
+        realKeys.push(key);
+      }
+    });
     return {
       cal: refined,
       found: refinedFound,
       realFound: refinedFound,
       synthKeys: [],
       paired: pairedCount(refinedMatched),
+      realKeys,
     };
   }
   return winner;
@@ -460,15 +485,34 @@ const completeLattice = (
     realFound >= 10 &&
     sizeConsistency(realMatched) >= 0.8
   ) {
+    const realKeys: number[] = [];
+    realMatched.forEach((entry, key) => {
+      if (entry) {
+        realKeys.push(key);
+      }
+    });
     return {
       cal: fit.cal,
       found: 15,
       realFound,
       synthKeys,
       paired: fit.paired,
+      realKeys,
     };
   }
   return fit;
+};
+
+/** 0-based key indexes a fit neither measured nor inferred. */
+const missingKeysOf = (fit: GridFit): number[] => {
+  const covered = new Set([...fit.realKeys, ...fit.synthKeys]);
+  const missing: number[] = [];
+  for (let key = 0; key < 15; key++) {
+    if (!covered.has(key)) {
+      missing.push(key);
+    }
+  }
+  return missing;
 };
 
 /**
@@ -517,6 +561,12 @@ export const runDetect = async (signal: AbortSignal): Promise<RecognizeResult> =
         `推算的键是第 ${fit.synthKeys.map((key) => key + 1).join("、")} 键——试弹时重点看这几个有没有压准。`,
       );
     }
+    const missing = missingKeysOf(fit);
+    if (missing.length > 0) {
+      lines.push(
+        `没找到的键是第 ${missing.map((key) => key + 1).join("、")} 键——保存后校准状态会显示「识别不完整」，缺 ${missing.length} 个。`,
+      );
+    }
     lines.push(
       "正在逐键试弹（第 1 键到第 15 键，逐行从左到右，每个约 0.35 秒）——先看发亮顺序对不对，这组坐标还没保存；试弹对了，回到本页点「保存识别到的坐标」。",
     );
@@ -525,7 +575,13 @@ export const runDetect = async (signal: AbortSignal): Promise<RecognizeResult> =
       await sleep(350, { signal });
     }
     lines.push("逐键试弹完成。");
-    return { text: lines.join("\n"), fit: fit.cal };
+    return {
+      text: lines.join("\n"),
+      fit: fit.cal,
+      foundKeys: fit.realKeys.map((key) => key + 1),
+      synthKeys: fit.synthKeys.map((key) => key + 1),
+      missingKeys: missing.map((key) => key + 1),
+    };
   };
 
   const runAttempt = async (
@@ -959,10 +1015,17 @@ export const runDetect = async (signal: AbortSignal): Promise<RecognizeResult> =
   if (best && best.found >= 12 && best.realFound >= 10) {
     return succeed(best);
   }
+  const bestMissing = best ? missingKeysOf(best) : [];
   lines.push(
-    `自动识别没锁定键格（最佳格点命中 ${best ? best.found : 0}/15，实测 ${best ? best.realFound : 0} 个），坐标没改。换个背景干净点的地方、把面板打开等一秒再试。`,
+    `自动识别没锁定键格（最佳格点命中 ${best ? best.found : 0}/15，实测 ${best ? best.realFound : 0} 个${bestMissing.length > 0 ? `，没找到第 ${bestMissing.map((key) => key + 1).join("、")} 键` : ""}），坐标没改。换个背景干净点的地方、把面板打开等一秒再试。`,
   );
-  return { text: lines.join("\n"), fit: null };
+  return {
+    text: lines.join("\n"),
+    fit: null,
+    foundKeys: best ? best.realKeys.map((key) => key + 1) : [],
+    synthKeys: best ? best.synthKeys.map((key) => key + 1) : [],
+    missingKeys: bestMissing.map((key) => key + 1),
+  };
 };
 
 export const calibrationJsonSchema = {
@@ -992,6 +1055,15 @@ export const CalibrationSchema: Schema<Calibration> = {
 export interface RecognizeResult {
   text: string;
   fit: Calibration | null;
+  /**
+   * Recognition completeness (0.4.5), all 1-based key numbers:
+   * the keys a real candidate claimed, the keys lattice completion
+   * inferred, and the keys not found at all. Only foundKeys counts
+   * toward "all 15 recognized".
+   */
+  foundKeys: number[];
+  synthKeys: number[];
+  missingKeys: number[];
 }
 
 const nullableCalibrationJsonSchema = {
@@ -999,6 +1071,8 @@ const nullableCalibrationJsonSchema = {
   properties: calibrationJsonSchema.properties,
   required: calibrationJsonSchema.required,
 };
+
+const keyListJsonSchema = { type: "array", items: { type: "number" } };
 
 export const RecognizeResultSchema: Schema<RecognizeResult> = {
   "~standard": {
@@ -1012,29 +1086,85 @@ export const RecognizeResultSchema: Schema<RecognizeResult> = {
         properties: {
           text: { type: "string" },
           fit: nullableCalibrationJsonSchema,
+          foundKeys: keyListJsonSchema,
+          synthKeys: keyListJsonSchema,
+          missingKeys: keyListJsonSchema,
         },
-        required: ["text", "fit"],
+        required: ["text", "fit", "foundKeys", "synthKeys", "missingKeys"],
         additionalProperties: false,
       }),
     },
   },
 };
 
+/**
+ * What the page hands to savecal: the fitted coordinates plus,
+ * since 0.4.5, the keys recognition truly measured, so the saved
+ * calibration can carry its completeness record. Callers that
+ * predate the record simply omit foundKeys; the save then stays
+ * "completeness unverified", like any pre-0.4.5 calibration.
+ */
+export interface SaveCalibrationInput extends Calibration {
+  foundKeys?: number[];
+}
+
+export const SaveCalibrationSchema: Schema<SaveCalibrationInput> = {
+  "~standard": {
+    version: 1,
+    vendor: "sky-piano",
+    validate: (value) => ({ value: value as SaveCalibrationInput }),
+    jsonSchema: {
+      input: () => ({
+        type: "object",
+        properties: {
+          ...calibrationJsonSchema.properties,
+          foundKeys: keyListJsonSchema,
+        },
+        required: calibrationJsonSchema.required,
+        additionalProperties: false,
+      }),
+      output: () => ({ type: "string" }),
+    },
+  },
+};
+
 /** Save a recognition result only after the user confirmed it. */
 export const saveCalibration = async (
-  cal: Calibration,
+  input: SaveCalibrationInput,
   signal: AbortSignal,
 ): Promise<string> => {
   const size = landscapeSize(await device.info({ signal }));
-  if (!isPlausibleCalibration(cal, size.width, size.height)) {
-    return `这组数值不合键尺寸，没保存：x0 ${cal.x0}、y0 ${cal.y0}、dx ${cal.dx}、dy ${cal.dy}`;
+  if (!isPlausibleCalibration(input, size.width, size.height)) {
+    return `这组数值不合键尺寸，没保存：x0 ${input.x0}、y0 ${input.y0}、dx ${input.dx}、dy ${input.dy}`;
   }
   const clean: Calibration = {
-    x0: Math.round(cal.x0),
-    y0: Math.round(cal.y0),
-    dx: Math.round(cal.dx),
-    dy: Math.round(cal.dy),
+    x0: Math.round(input.x0),
+    y0: Math.round(input.y0),
+    dx: Math.round(input.dx),
+    dy: Math.round(input.dy),
   };
-  await writeCalibration(clean);
-  return `校准已保存：x0 ${clean.x0}、y0 ${clean.y0}、dx ${clean.dx}、dy ${clean.dy}`;
+  // Keep only well-formed key numbers, deduped and in key order.
+  const foundKeys =
+    input.foundKeys === undefined
+      ? undefined
+      : [...new Set(input.foundKeys.filter(
+          (key) => Number.isInteger(key) && key >= 1 && key <= 15,
+        ))].sort((a, b) => a - b);
+  await writeCalibrationRecord(
+    foundKeys === undefined ? clean : { ...clean, foundKeys },
+  );
+  const base = `校准已保存：x0 ${clean.x0}、y0 ${clean.y0}、dx ${clean.dx}、dy ${clean.dy}`;
+  if (foundKeys === undefined) {
+    return base;
+  }
+  if (foundKeys.length >= 15) {
+    return `${base}；15 个键全部实测到了，完整度 15/15。`;
+  }
+  const missing = [];
+  for (let key = 1; key <= 15; key++) {
+    if (!foundKeys.includes(key)) {
+      missing.push(key);
+    }
+  }
+  return `${base}；实测到 ${foundKeys.length}/15 个键，缺第 ${missing.join("、")} 键，校准状态会显示「识别不完整」。`;
 };

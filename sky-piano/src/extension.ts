@@ -12,8 +12,8 @@ import {
   type Calibration,
 } from "./keys";
 import {
-  CalibrationSchema,
   RecognizeResultSchema,
+  SaveCalibrationSchema,
   runDetect,
   saveCalibration,
 } from "./recognition";
@@ -22,6 +22,7 @@ import {
   readBuiltinIndex,
   readBuiltinNotes,
   readCalibration,
+  readCalibrationRecord,
   readCommand,
   readMySongs,
   readQueue,
@@ -43,6 +44,24 @@ import {
 } from "./storage";
 
 /**
+ * SkyAutoPiano 0.4.5 - three acceptance items. (1) Recognition
+ * completeness is recorded and reported honestly (Grace's rule:
+ * only 15/15 truly measured keys may read as "recognized"):
+ * recognize returns per-key found / inferred / missing lists,
+ * savecal stores the measured keys with the calibration, and
+ * status reports calFound / calMissing; calibrations saved
+ * before this version have no record and read as unverified.
+ * (2) Per-song speed gears: a queue entry may carry one of the
+ * three preset gears (0.8 / 1 / 1.25); the service applies it
+ * when that song starts, overriding the global speed for that
+ * song only; no gear means follow the global speed. The new
+ * queuesetgear action persists the choice and nudges a running
+ * service with a "reloadqueue" command that merges only the
+ * gear fields into its in-memory queue. (3) The assistive-dot
+ * dialog fixes live on the native side (same-connection
+ * pre-check, factual wording); the engine's own texts here were
+ * already factual.
+ *
  * SkyAutoPiano 0.4.4 - the app edition's local-file import stops
  * going through the host's pick-a-file form (and its "the
  * selection was cancelled" report): the native side opens the
@@ -109,7 +128,7 @@ import {
  * confirm-before-save gate, dual update checks over the mirrors.
  */
 
-const VERSION = "0.4.4";
+const VERSION = "0.4.5";
 const FEED_URL =
   "https://github.com/soci-art/SkyAutoPianoSub/releases/latest/download/swiplets.json";
 const HOT_URL =
@@ -277,6 +296,32 @@ const moveInputSchema: Schema<{ from: number; to: number }> = {
   },
 };
 
+const gearInputSchema: Schema<{ index: number; gear: number }> = {
+  "~standard": {
+    version: 1,
+    vendor: "sky-piano",
+    validate: (value) => ({ value: value as { index: number; gear: number } }),
+    jsonSchema: {
+      input: () => ({
+        type: "object",
+        properties: {
+          index: { type: "integer" },
+          gear: { type: "number" },
+        },
+        required: ["index", "gear"],
+        additionalProperties: false,
+      }),
+      output: () => ({ type: "string" }),
+    },
+  },
+};
+
+/** The three per-song speed presets; anything else is no gear. */
+const gearOf = (entry: QueueEntry): number | undefined =>
+  entry.gear === 0.8 || entry.gear === 1 || entry.gear === 1.25
+    ? entry.gear
+    : undefined;
+
 const fileImportSchema: Schema<{ name: string; data: string }> = {
   "~standard": {
     version: 1,
@@ -356,8 +401,9 @@ const queueJsonSchema = {
         properties: {
           name: { type: "string" },
           meta: { type: "string" },
+          gear: { type: "number" },
         },
-        required: ["name", "meta"],
+        required: ["name", "meta", "gear"],
         additionalProperties: false,
       },
     },
@@ -370,7 +416,8 @@ const queueJsonSchema = {
 };
 
 interface QueueView {
-  entries: { name: string; meta: string }[];
+  /** gear: the entry's speed preset, 0 = follow the global speed. */
+  entries: { name: string; meta: string; gear: number }[];
   state: string;
   song: string;
   mode: string;
@@ -401,6 +448,8 @@ const statusJsonSchema = {
     heartbeatAge: { type: ["number", "null"] },
     calibrated: { type: "boolean" },
     calText: { type: "string" },
+    calFound: { type: ["number", "null"] },
+    calMissing: { type: "array", items: { type: "number" } },
     log: { type: "array", items: { type: "string" } },
   },
   required: [
@@ -414,6 +463,8 @@ const statusJsonSchema = {
     "heartbeatAge",
     "calibrated",
     "calText",
+    "calFound",
+    "calMissing",
     "log",
   ],
   additionalProperties: false,
@@ -430,6 +481,16 @@ interface StatusView {
   heartbeatAge: number | null;
   calibrated: boolean;
   calText: string;
+  /**
+   * Recognition completeness of the saved calibration (0.4.5):
+   * how many of the 15 keys were truly measured when it was
+   * saved, and which 1-based keys were not. calFound is null
+   * when there is no usable calibration OR when the saved one
+   * predates completeness records (unverified) — calMissing
+   * then stays empty and the null is what carries the meaning.
+   */
+  calFound: number | null;
+  calMissing: number[];
   log: string[];
 }
 
@@ -479,7 +540,14 @@ const appendLog = async (line: string) => {
 };
 
 const sendCommand = async (
-  cmd: "play" | "pause" | "resume" | "next" | "stop" | "reshuffle",
+  cmd:
+    | "play"
+    | "pause"
+    | "resume"
+    | "next"
+    | "stop"
+    | "reshuffle"
+    | "reloadqueue",
 ) => {
   const previous = await readCommand();
   const seq = (previous?.seq ?? 0) + 1;
@@ -682,7 +750,9 @@ const runService = async (signal: AbortSignal): Promise<void> => {
       return false;
     }
     const settings = await readSettings();
-    status.speed = settings.speed;
+    // A per-song gear (0.4.5) overrides the global speed for
+    // this song only; no gear means the global speed rules.
+    status.speed = gearOf(entry) ?? settings.speed;
     groups = groupNotes(entry.notes);
     groupIdx = 0;
     dispatches = buildDispatches(groups);
@@ -1076,6 +1146,20 @@ const runService = async (signal: AbortSignal): Promise<void> => {
           await appendLog(
             `${stamp()} 随机模式：待播顺序已打乱（队列共 ${queue.length} 首）`,
           );
+        } else if (command.cmd === "reloadqueue") {
+          // Per-song gear edit (0.4.5): merge only the gear
+          // fields from the on-disk queue into the in-memory
+          // one, by index. Order, notes and queuePos stay
+          // untouched, and the current song keeps the speed it
+          // started with. A length mismatch means the queue was
+          // structurally edited mid-playback, which the
+          // in-memory copy does not track anyway — skip then.
+          const disk = await readQueue();
+          if (disk.length === queue.length) {
+            for (let i = 0; i < queue.length; i++) {
+              queue[i].gear = disk[i].gear;
+            }
+          }
         }
         await persist();
       }
@@ -1313,6 +1397,7 @@ const queueViewOf = async (): Promise<QueueView> => {
     entries: queue.map((entry) => ({
       name: entry.name,
       meta: `${(entry.noteCount ?? entry.notes.length / 2)} 音`,
+      gear: gearOf(entry) ?? 0,
     })),
     state: status?.state ?? "idle",
     song: status?.song ?? "",
@@ -1340,9 +1425,25 @@ export default defineExtension({
         const settings = await readSettings();
         const feedVersion = await remoteFeedVersion(signal);
         const size = landscapeSize(await device.info({ signal }));
-        const saved = await readCalibration();
+        const saved = await readCalibrationRecord();
         const calibrated =
           saved !== null && isPlausibleCalibration(saved, size.width, size.height);
+        // Completeness of the saved calibration (0.4.5): only a
+        // record written by savecal 0.4.5+ carries foundKeys.
+        let calFound: number | null = null;
+        let calMissing: number[] = [];
+        if (calibrated && saved && saved.foundKeys !== undefined) {
+          const found = [...new Set(saved.foundKeys.filter(
+            (key) => Number.isInteger(key) && key >= 1 && key <= 15,
+          ))].sort((a, b) => a - b);
+          calFound = found.length;
+          calMissing = [];
+          for (let key = 1; key <= 15; key++) {
+            if (!found.includes(key)) {
+              calMissing.push(key);
+            }
+          }
+        }
         return {
           state: current?.state ?? "idle",
           song: current?.song ?? "",
@@ -1356,6 +1457,8 @@ export default defineExtension({
           calText: calibrated
             ? `${saved.x0}/${saved.y0}/${saved.dx}/${saved.dy}`
             : "未识别（用默认位置）",
+          calFound,
+          calMissing,
           log: current?.log ?? [],
         };
       },
@@ -1404,7 +1507,7 @@ export default defineExtension({
 
     savecal: defineAction({
       title: "Save a calibration confirmed by the user",
-      input: CalibrationSchema,
+      input: SaveCalibrationSchema,
       output: report,
       run: (cal, { signal }) => saveCalibration(cal, signal),
     }),
@@ -1555,6 +1658,28 @@ export default defineExtension({
       output: queueSchema,
       run: async () => {
         await writeQueue([]);
+        return queueViewOf();
+      },
+    }),
+
+    queuesetgear: defineAction({
+      title: "Set one queued song's speed gear",
+      input: gearInputSchema,
+      output: queueSchema,
+      run: async ({ index, gear }) => {
+        const queue = await readQueue();
+        if (index >= 0 && index < queue.length) {
+          // Only the three presets stick; any other value
+          // (0 from the page) clears the gear back to
+          // "follow the global speed".
+          if (gear === 0.8 || gear === 1 || gear === 1.25) {
+            queue[index].gear = gear;
+          } else {
+            delete queue[index].gear;
+          }
+          await writeQueue(queue);
+          await sendCommand("reloadqueue");
+        }
         return queueViewOf();
       },
     }),

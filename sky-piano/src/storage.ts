@@ -29,6 +29,25 @@ export const readCalibration = () =>
 export const writeCalibration = (calibration: Calibration) =>
   writeJson("calibration.json", calibration);
 
+/**
+ * A saved calibration plus its recognition-completeness record
+ * (0.4.5): the 1-based key numbers recognition truly measured when
+ * the calibration was saved. Lattice-completed (inferred) keys and
+ * keys no candidate claimed are NOT in the list — only a full 15
+ * means every key position was actually seen. Calibrations saved
+ * before 0.4.5 carry no list at all; readers must treat those as
+ * "completeness unverified", never as complete.
+ */
+export interface CalibrationRecord extends Calibration {
+  foundKeys?: number[];
+}
+
+export const readCalibrationRecord = () =>
+  readJson<CalibrationRecord>("calibration.json");
+
+export const writeCalibrationRecord = (record: CalibrationRecord) =>
+  writeJson("calibration.json", record);
+
 // ---------------------------------------------------------------------------
 // Player state, shared between the page, the shortcut actions and the
 // background service through files in the data directory. The page
@@ -57,6 +76,13 @@ export interface QueueEntry {
   bid?: number;
   /** My-library id, for reference-resolved entries. */
   mid?: string;
+  /**
+   * Per-song speed gear (0.4.5): one of the three presets
+   * 0.8 / 1 / 1.25. Absent means "follow the global speed". The
+   * service applies the gear captured for the entry when that
+   * song starts, overriding the global speed for that song only.
+   */
+  gear?: number;
 }
 
 export type PlayerState = "idle" | "playing" | "paused";
@@ -64,7 +90,14 @@ export type PlayerState = "idle" | "playing" | "paused";
 export interface PlayerCommand {
   /** Monotonic id so the service can tell a fresh command from a stale file. */
   seq: number;
-  cmd: "play" | "pause" | "resume" | "next" | "stop" | "reshuffle";
+  cmd:
+    | "play"
+    | "pause"
+    | "resume"
+    | "next"
+    | "stop"
+    | "reshuffle"
+    | "reloadqueue";
   at: number;
 }
 
