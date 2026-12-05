@@ -56,7 +56,7 @@ const strings: typeof locales.en = Object.assign(
 
 const piano = actions<typeof extension>();
 
-const VERSION = "0.4.2";
+const VERSION = "0.4.3";
 const LIST_LIMIT = 30;
 
 // Edition split (spec items 16/21): inside the standalone app the

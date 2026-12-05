@@ -43,6 +43,16 @@ import {
 } from "./storage";
 
 /**
+ * SkyAutoPiano 0.4.3 - the play mode becomes a pure playback
+ * state (Grace, 2026-12-05): it no longer builds the queue from
+ * the library. setplaymode("shuffle") shuffles only the pending
+ * entries of the existing queue (the current song keeps its
+ * place) and tells the service to re-sync via a "reshuffle"
+ * command; setplaymode("normal") flips the flag and nothing
+ * else. Queue edits never touch the mode. shuffleplay survives
+ * as an alias of the shuffle switch; its old whole-library
+ * meaning is gone.
+ *
  * SkyAutoPiano 0.3.0 - the UI trio Grace locked on 2026-11-10
  * 23:20. (1) The page's transport section keeps only Start and
  * Stop; Pause/Resume and Next leave the page (their actions stay
@@ -90,7 +100,7 @@ import {
  * confirm-before-save gate, dual update checks over the mirrors.
  */
 
-const VERSION = "0.4.1";
+const VERSION = "0.4.3";
 const FEED_URL =
   "https://github.com/soci-art/SkyAutoPianoSub/releases/latest/download/swiplets.json";
 const HOT_URL =
@@ -440,7 +450,7 @@ const appendLog = async (line: string) => {
 };
 
 const sendCommand = async (
-  cmd: "play" | "pause" | "resume" | "next" | "stop",
+  cmd: "play" | "pause" | "resume" | "next" | "stop" | "reshuffle",
 ) => {
   const previous = await readCommand();
   const seq = (previous?.seq ?? 0) + 1;
@@ -1005,6 +1015,28 @@ const runService = async (signal: AbortSignal): Promise<void> => {
             await appendLog(`${stamp()} 已停止《${status.song}》`);
           }
           await finishToIdle();
+        } else if (command.cmd === "reshuffle") {
+          // Mode switch to shuffle (0.4.3): the action has already
+          // shuffled the pending entries on disk; re-sync the
+          // in-memory queue so a session in progress picks up the
+          // new order. The head of the on-disk queue (everything
+          // up to and including the current song) was preserved,
+          // so queuePos still points at the current song and its
+          // already-built dispatches are untouched. Reference
+          // entries are resolved exactly like at play start.
+          queue = await readQueue();
+          for (const entry of queue) {
+            if (entry.notes.length === 0 && entry.bid !== undefined) {
+              entry.notes = await readBuiltinNotes(entry.bid);
+            } else if (entry.notes.length === 0 && entry.mid) {
+              const mine = await readMySongs();
+              entry.notes = mine.find((m) => m.id === entry.mid)?.notes ?? [];
+            }
+          }
+          status.queueTotal = queue.length;
+          await appendLog(
+            `${stamp()} 随机模式：待播顺序已打乱（队列共 ${queue.length} 首）`,
+          );
         }
         await persist();
       }
@@ -1211,6 +1243,30 @@ const control = (
     },
   });
 
+/**
+ * Shuffle the pending part of the queue on disk (0.4.3 mode
+ * semantics): the entries up to and including the song now
+ * playing or paused keep their places — the current song's
+ * position never moves — and everything still to come is
+ * Fisher-Yates shuffled in place. When nothing is playing the
+ * whole queue is "still to come". Returns the queue length.
+ */
+const shufflePendingQueue = async (): Promise<number> => {
+  const queue = await readQueue();
+  const status = await readStatus();
+  const keep =
+    (status?.state === "playing" || status?.state === "paused") &&
+    status.queueIndex >= 1
+      ? Math.min(status.queueIndex, queue.length)
+      : 0;
+  for (let i = queue.length - 1; i > keep; i--) {
+    const j = keep + Math.floor(Math.random() * (i - keep + 1));
+    [queue[i], queue[j]] = [queue[j], queue[i]];
+  }
+  await writeQueue(queue);
+  return queue.length;
+};
+
 const queueViewOf = async (): Promise<QueueView> => {
   const queue = await readQueue();
   const status = await readStatus();
@@ -1401,7 +1457,6 @@ export default defineExtension({
           }
           queue.push({ name: entry.n, source: "builtin", notes });
           await writeQueue(queue);
-          await writeQueueMode("normal");
           return `已加入队列：《${entry.n}》（队列共 ${queue.length} 首）`;
         }
         const mine = await readMySongs();
@@ -1411,7 +1466,6 @@ export default defineExtension({
         }
         queue.push({ name: song.name, source: "mine", notes: song.notes });
         await writeQueue(queue);
-        await writeQueueMode("normal");
         return `已加入队列：《${song.name}》（队列共 ${queue.length} 首）`;
       },
     }),
@@ -1462,52 +1516,45 @@ export default defineExtension({
       output: queueSchema,
       run: async () => {
         await writeQueue([]);
-        await writeQueueMode("normal");
         return queueViewOf();
       },
     }),
 
     shuffleplay: defineAction({
-      title: "Shuffle the whole library into the queue and play",
+      // 0.4.3: this action's old meaning — shuffle the whole
+      // library into the queue and play — is retired. The play
+      // mode is a playback state now, not a queue source: this
+      // action is kept as an alias of the mode switch so existing
+      // callers land on the new semantics.
+      title: "Switch to shuffle mode (shuffles the queue's pending songs)",
       output: report,
       run: async () => {
-        const index = await readBuiltinIndex();
-        const mine = await readMySongs();
-        const refs: QueueEntry[] = [
-          ...index.map(
-            (entry): QueueEntry => ({
-              name: entry.n,
-              source: "builtin",
-              notes: [],
-              noteCount: entry.c,
-              bid: entry.i,
-            }),
-          ),
-          ...mine.map(
-            (song): QueueEntry => ({
-              name: song.name,
-              source: "mine",
-              notes: [],
-              noteCount: song.notes.length / 2,
-              mid: song.id,
-            }),
-          ),
-        ];
-        if (refs.length === 0) {
-          return "曲库是空的，没法随机播放";
+        const total = await shufflePendingQueue();
+        if (total === 0) {
+          return "播放列表是空的，先加几首歌再开随机";
         }
-        // Fisher-Yates; every tap reshuffles from scratch.
-        for (let i = refs.length - 1; i > 0; i--) {
-          const j = Math.floor(Math.random() * (i + 1));
-          [refs[i], refs[j]] = [refs[j], refs[i]];
-        }
-        await writeQueue(refs);
         await writeQueueMode("shuffle");
-        const seq = await sendCommand("play");
-        await appendLog(
-          `${stamp()} 随机播放：全部 ${refs.length} 首已洗牌入队（#${seq}）`,
-        );
-        return `随机播放：全部 ${refs.length} 首已随机排入播放列表，开始播放——切回光遇即可`;
+        await sendCommand("reshuffle");
+        return "已切到随机模式：播放列表里还没播的歌已打乱顺序";
+      },
+    }),
+
+    setplaymode: defineAction({
+      title: "Set the play mode (normal or shuffle)",
+      input: report,
+      output: queueSchema,
+      run: async (mode) => {
+        if (mode === "shuffle") {
+          await shufflePendingQueue();
+          await writeQueueMode("shuffle");
+          await sendCommand("reshuffle");
+        } else {
+          // Back to sequential: only the flag flips — the queue,
+          // including whatever order a shuffle left behind, stays
+          // exactly as it is.
+          await writeQueueMode("normal");
+        }
+        return queueViewOf();
       },
     }),
 

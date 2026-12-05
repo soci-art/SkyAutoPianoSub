@@ -64,7 +64,7 @@ export type PlayerState = "idle" | "playing" | "paused";
 export interface PlayerCommand {
   /** Monotonic id so the service can tell a fresh command from a stale file. */
   seq: number;
-  cmd: "play" | "pause" | "resume" | "next" | "stop";
+  cmd: "play" | "pause" | "resume" | "next" | "stop" | "reshuffle";
   at: number;
 }
 
@@ -103,9 +103,12 @@ export const writeQueue = (queue: QueueEntry[]) =>
   writeJson("queue.json", queue);
 
 /**
- * How the current queue was built. "shuffle" queues come from the
- * shuffle-play entry and display as a random list instead of a
- * count. Written by queue-mutating actions; the page only reads it.
+ * The queue's play mode. Since 0.4.3 this is a playback state
+ * only: it says nothing about how the queue was built, and queue
+ * edits (add / remove / move / clear) never touch it. Only the
+ * mode switch (setplaymode, and shuffleplay as its alias) writes
+ * it; switching to "shuffle" additionally shuffles the pending
+ * entries of the current queue in place.
  */
 export type QueueMode = "normal" | "shuffle";
 
