@@ -43,6 +43,15 @@ import {
 } from "./storage";
 
 /**
+ * SkyAutoPiano 0.4.4 - the app edition's local-file import stops
+ * going through the host's pick-a-file form (and its "the
+ * selection was cancelled" report): the native side opens the
+ * system document picker itself (JSON only, cancel stays silent)
+ * and hands the picked file's raw bytes to the new importfile
+ * action as base64. The bytes run through the exact same
+ * decode/parse/import path as pickfile; pickfile itself stays
+ * for the plugin page.
+ *
  * SkyAutoPiano 0.4.3 - the play mode becomes a pure playback
  * state (Grace, 2026-12-05): it no longer builds the queue from
  * the library. setplaymode("shuffle") shuffles only the pending
@@ -100,7 +109,7 @@ import {
  * confirm-before-save gate, dual update checks over the mirrors.
  */
 
-const VERSION = "0.4.3";
+const VERSION = "0.4.4";
 const FEED_URL =
   "https://github.com/soci-art/SkyAutoPianoSub/releases/latest/download/swiplets.json";
 const HOT_URL =
@@ -261,6 +270,26 @@ const moveInputSchema: Schema<{ from: number; to: number }> = {
           to: { type: "integer" },
         },
         required: ["from", "to"],
+        additionalProperties: false,
+      }),
+      output: () => ({ type: "string" }),
+    },
+  },
+};
+
+const fileImportSchema: Schema<{ name: string; data: string }> = {
+  "~standard": {
+    version: 1,
+    vendor: "sky-piano",
+    validate: (value) => ({ value: value as { name: string; data: string } }),
+    jsonSchema: {
+      input: () => ({
+        type: "object",
+        properties: {
+          name: { type: "string" },
+          data: { type: "string" },
+        },
+        required: ["name", "data"],
         additionalProperties: false,
       }),
       output: () => ({ type: "string" }),
@@ -530,6 +559,16 @@ const parseSheetText = (text: string): ParsedSong[] | string => {
     out.push({ name: String(sheet?.name ?? "（无名）"), notes: packed });
   }
   return out;
+};
+
+/** Decode base64 (the native side's file hand-off) into raw bytes. */
+const base64ToBytes = (text: string): Uint8Array => {
+  const binary = atob(text.replace(/\s+/g, ""));
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
 };
 
 const decodeSheetBytes = (bytes: Uint8Array): string => {
@@ -1787,6 +1826,26 @@ export default defineExtension({
           }
           throw error;
         }
+      },
+    }),
+
+    importfile: defineAction({
+      title: "Import sheet contents handed over by the app into my library",
+      input: fileImportSchema,
+      output: report,
+      run: async ({ name, data }) => {
+        let bytes: Uint8Array;
+        try {
+          bytes = base64ToBytes(data);
+        } catch {
+          return `「${name}」没收下：文件内容读不出来。`;
+        }
+        const parsed = parseSheetText(decodeSheetBytes(bytes));
+        if (typeof parsed === "string") {
+          return `选中了「${name}」，但没收下：${parsed}。`;
+        }
+        const summary = await importSongs(parsed);
+        return `已从「${name}」导入我的曲库：${summary}。`;
       },
     }),
 
