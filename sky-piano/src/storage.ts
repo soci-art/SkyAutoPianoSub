@@ -139,25 +139,34 @@ export const readStatus = () => readJson<PlayerStatus>("status.json");
 export const writeStatus = (status: PlayerStatus) =>
   writeJson("status.json", status);
 
-export const readQueue = async (): Promise<QueueEntry[]> =>
-  (await readJson<QueueEntry[]>("queue.json")) ?? [];
-
-export const writeQueue = async (queue: QueueEntry[]) => {
-  // The queue file is always alphabetical (Grace, 2026-12-06):
-  // sorted by the library's pinyin sort key where the name is a
-  // built-in song, by plain name otherwise. Sorting at this
-  // single choke point keeps every writer (add / remove / move /
-  // gear) honest. Shuffle playback order lives in the service's
-  // in-memory bag, never in this file.
+/// The queue's alphabetical order (Grace, 2026-12-06): by the
+/// library's pinyin sort key where the name is a built-in song,
+/// by plain name otherwise. One helper for every reader and
+/// writer, so the displayed list, the page's indices and the
+/// service's in-memory queue always share this one order.
+const sortQueueEntries = async (
+  queue: QueueEntry[],
+): Promise<QueueEntry[]> => {
   const index = await readBuiltinIndex().catch(() => [] as LibraryEntry[]);
   const keys = new Map(index.map((e) => [e.n, e.s ?? e.n]));
   const keyOf = (entry: QueueEntry) => keys.get(entry.name) ?? entry.name;
-  const sorted = [...queue].sort((a, b) => {
+  return [...queue].sort((a, b) => {
     const ka = keyOf(a);
     const kb = keyOf(b);
     return ka < kb ? -1 : ka > kb ? 1 : 0;
   });
-  await writeJson("queue.json", sorted);
+};
+
+export const readQueue = async (): Promise<QueueEntry[]> =>
+  // Sorted on read as well as on write (0.4.8): a queue file
+  // written before the ordering rule — or by an older engine —
+  // still presents alphabetically the moment it is loaded, with
+  // no edit needed to trigger a re-write. Shuffle playback
+  // order lives in the service's in-memory bag, never here.
+  sortQueueEntries((await readJson<QueueEntry[]>("queue.json")) ?? []);
+
+export const writeQueue = async (queue: QueueEntry[]) => {
+  await writeJson("queue.json", await sortQueueEntries(queue));
 };
 
 /**

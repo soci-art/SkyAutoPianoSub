@@ -76,6 +76,14 @@ import {
  * New action queueplay (command "playindex"): tapping a queue
  * entry plays that song now, from idle or mid-playback.
  *
+ * SkyAutoPiano 0.4.8 - the alphabetical order is applied on read
+ * too, not only on write: a queue saved before the ordering
+ * rule (or by an older engine) shows A-Z the moment it loads,
+ * no edit needed first. The order the page shows, the indices
+ * its taps carry and the service's in-memory queue are the one
+ * order; the shuffle bag is dealt over it, so what plays next
+ * stays genuinely random while the list itself never moves.
+ *
  * SkyAutoPiano 0.4.4 - the app edition's local-file import stops
  * going through the host's pick-a-file form (and its "the
  * selection was cancelled" report): the native side opens the
