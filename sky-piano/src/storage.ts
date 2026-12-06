@@ -97,8 +97,12 @@ export interface PlayerCommand {
     | "next"
     | "stop"
     | "reshuffle"
-    | "reloadqueue";
+    | "reloadqueue"
+    | "playindex"
+    | "remode";
   at: number;
+  /** Queue position for "playindex" (0-based). */
+  index?: number;
 }
 
 export interface PlayerStatus {
@@ -107,6 +111,12 @@ export interface PlayerStatus {
   song: string;
   /** 1-based position inside the queue while playing (0 when idle). */
   queueIndex: number;
+  /** 1-based position of the song that plays after the current
+   * one (0 when there is none, or the shuffle bag has not dealt
+   * it yet). The queue file itself is never reordered, so in
+   * shuffle mode this is the only place the real next song
+   * shows. */
+  nextIndex?: number;
   queueTotal: number;
   /** Notes already played in the current song. */
   notesPlayed: number;
@@ -132,16 +142,32 @@ export const writeStatus = (status: PlayerStatus) =>
 export const readQueue = async (): Promise<QueueEntry[]> =>
   (await readJson<QueueEntry[]>("queue.json")) ?? [];
 
-export const writeQueue = (queue: QueueEntry[]) =>
-  writeJson("queue.json", queue);
+export const writeQueue = async (queue: QueueEntry[]) => {
+  // The queue file is always alphabetical (Grace, 2026-12-06):
+  // sorted by the library's pinyin sort key where the name is a
+  // built-in song, by plain name otherwise. Sorting at this
+  // single choke point keeps every writer (add / remove / move /
+  // gear) honest. Shuffle playback order lives in the service's
+  // in-memory bag, never in this file.
+  const index = await readBuiltinIndex().catch(() => [] as LibraryEntry[]);
+  const keys = new Map(index.map((e) => [e.n, e.s ?? e.n]));
+  const keyOf = (entry: QueueEntry) => keys.get(entry.name) ?? entry.name;
+  const sorted = [...queue].sort((a, b) => {
+    const ka = keyOf(a);
+    const kb = keyOf(b);
+    return ka < kb ? -1 : ka > kb ? 1 : 0;
+  });
+  await writeJson("queue.json", sorted);
+};
 
 /**
  * The queue's play mode. Since 0.4.3 this is a playback state
  * only: it says nothing about how the queue was built, and queue
  * edits (add / remove / move / clear) never touch it. Only the
  * mode switch (setplaymode, and shuffleplay as its alias) writes
- * it; switching to "shuffle" additionally shuffles the pending
- * entries of the current queue in place.
+ * it. Since 0.4.7 the mode never reorders the queue file (the
+ * file stays alphabetical); in shuffle mode the service picks
+ * the next song from an in-memory shuffled bag instead.
  */
 export type QueueMode = "normal" | "shuffle";
 

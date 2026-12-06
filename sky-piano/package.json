@@ -1,7 +1,7 @@
 {
   "name": "sky-piano",
   "private": true,
-  "version": "0.4.6",
+  "version": "0.4.7",
   "scripts": {
     "build": "swipt project build",
     "check": "tsc"

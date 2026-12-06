@@ -1335,38 +1335,14 @@ export default function App() {
             <Section
               title={
                 queueMode === "shuffle"
-                  ? "随机列表 · 左划删除 · 长按拖动排序"
-                  : `共 ${queue.length} 首 · 按顺序播放 · 左划删除 · 长按拖动排序`
+                  ? `共 ${queue.length} 首 · 随机播放 · 按字母排序 · 左划删除`
+                  : `共 ${queue.length} 首 · 按顺序播放 · 按字母排序 · 左划删除`
               }
             >
               {queue.length === 0 ? <Text>{strings.queueEmpty}</Text> : null}
               <ListForEach
                 data={queue}
                 keyExtractor={(song, index) => `${index}:${song.name}`}
-                onMove={(sources, destination) => {
-                  const from = sources[0];
-                  if (from === undefined) {
-                    return;
-                  }
-                  const to =
-                    destination > from ? destination - 1 : destination;
-                  if (to === from) {
-                    return;
-                  }
-                  const next = [...queue];
-                  const [moved] = next.splice(from, 1);
-                  next.splice(to, 0, moved);
-                  setQueue(next);
-                  piano
-                    .queuemove({ from, to })
-                    .then((view) => {
-                      if (view) {
-                        setQueue(view.entries);
-                        setQueueMode(view.mode ?? "normal");
-                      }
-                    })
-                    .catch(() => undefined);
-                }}
               >
                 {({ item: song, index }) => (
                   <SwipeActions>
@@ -1398,11 +1374,15 @@ export default function App() {
                             播放中
                           </Text>
                         ) : null}
-                        <Text
-                          modifiers={[foregroundStyle(GRAY), font({ size: 18 })]}
-                        >
-                          ≡
-                        </Text>
+                        <Button
+                          label="播放"
+                          onPress={() =>
+                            step("点播", async () => {
+                              const answer = await piano.queueplay(index);
+                              return answer ?? `开始播放：《${song.name}》`;
+                            })
+                          }
+                        />
                       </HStack>
                       <Picker
                         selection={

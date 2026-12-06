@@ -40,6 +40,7 @@ import {
   type MySong,
   type PlayerStatus,
   type QueueEntry,
+  type QueueMode,
   dataFileExists,
 } from "./storage";
 
@@ -61,6 +62,19 @@ import {
  * dialog fixes live on the native side (same-connection
  * pre-check, factual wording); the engine's own texts here were
  * already factual.
+ *
+ * SkyAutoPiano 0.4.7 - the playlist is alphabetical and shuffle
+ * no longer touches it (Grace, 2026-12-06). writeQueue sorts
+ * every write by the library's pinyin sort key, so the list the
+ * page shows is A-Z in both modes. The 0.4.3 in-place shuffle
+ * is retired: setplaymode only flips the flag and sends a
+ * "remode" command, and the service picks shuffle playback
+ * from an in-memory bag (a shuffled index order it deals at
+ * play start and re-deals when exhausted, never repeating the
+ * song that just ended) — the file order never changes, and
+ * status.nextIndex reports the song that actually plays next.
+ * New action queueplay (command "playindex"): tapping a queue
+ * entry plays that song now, from idle or mid-playback.
  *
  * SkyAutoPiano 0.4.4 - the app edition's local-file import stops
  * going through the host's pick-a-file form (and its "the
@@ -550,11 +564,19 @@ const sendCommand = async (
     | "next"
     | "stop"
     | "reshuffle"
-    | "reloadqueue",
+    | "reloadqueue"
+    | "playindex"
+    | "remode",
+  index?: number,
 ) => {
   const previous = await readCommand();
   const seq = (previous?.seq ?? 0) + 1;
-  await writeCommand({ seq, cmd, at: Date.now() });
+  await writeCommand({
+    seq,
+    cmd,
+    at: Date.now(),
+    ...(index !== undefined ? { index } : {}),
+  });
   return seq;
 };
 
@@ -717,11 +739,19 @@ const runService = async (signal: AbortSignal): Promise<void> => {
   status.song = "";
   status.queueIndex = 0;
   status.notesPlayed = 0;
+  status.nextIndex = 0;
   let lastSeq = (await readCommand())?.seq ?? 0;
 
   let cal: Calibration | null = null;
   let queue: QueueEntry[] = [];
   let queuePos = 0;
+  // Play mode as the service tracks it (0.4.7): in shuffle mode
+  // the next song comes from `bag`, a shuffled order of queue
+  // indices dealt in memory. The queue file is alphabetical and
+  // is never reordered for playback.
+  let playMode: QueueMode = "normal";
+  let bag: number[] = [];
+  let bagPos = 0;
   let groups: Group[] = [];
   let groupIdx = 0;
   let songStartAt = 0;
@@ -747,11 +777,44 @@ const runService = async (signal: AbortSignal): Promise<void> => {
   };
   await persist();
 
+  const shuffledIndices = (length: number): number[] => {
+    const order = Array.from({ length }, (_, i) => i);
+    for (let i = order.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [order[i], order[j]] = [order[j], order[i]];
+    }
+    return order;
+  };
+
+  // The 1-based position of the song that plays after the
+  // current one (0 = none, or the shuffle bag is exhausted and
+  // the next deal has not happened yet).
+  const peekNextIndex = (): number => {
+    if (playMode === "shuffle") {
+      return bagPos + 1 < bag.length ? bag[bagPos + 1] + 1 : 0;
+    }
+    return queuePos + 1 < queue.length ? queuePos + 2 : 0;
+  };
+
+  // Reference entries (bid/mid, no notes) resolve to inline
+  // notes once, here, so startSong only ever sees notes.
+  const resolveQueueRefs = async (entries: QueueEntry[]) => {
+    for (const entry of entries) {
+      if (entry.notes.length === 0 && entry.bid !== undefined) {
+        entry.notes = await readBuiltinNotes(entry.bid);
+      } else if (entry.notes.length === 0 && entry.mid) {
+        const mine = await readMySongs();
+        entry.notes = mine.find((m) => m.id === entry.mid)?.notes ?? [];
+      }
+    }
+  };
+
   const startSong = async (index: number): Promise<boolean> => {
     const entry = queue[index];
     if (!entry) {
       return false;
     }
+    queuePos = index;
     const settings = await readSettings();
     // A per-song gear (0.4.5) overrides the global speed for
     // this song only; no gear means the global speed rules.
@@ -764,9 +827,35 @@ const runService = async (signal: AbortSignal): Promise<void> => {
     status.queueIndex = index + 1;
     status.queueTotal = queue.length;
     status.notesPlayed = 0;
+    status.nextIndex = peekNextIndex();
     songStartAt = Date.now() + 400;
     status.state = "playing";
     return true;
+  };
+
+  // Move to the next song per the current mode; false when the
+  // queue is done. In shuffle mode the bag decides; an exhausted
+  // bag is re-dealt on the spot, never repeating the song that
+  // just ended when the queue has more than one song.
+  const advance = async (): Promise<boolean> => {
+    if (playMode === "shuffle") {
+      if (bagPos + 1 >= bag.length) {
+        if (queue.length <= 1) {
+          return false;
+        }
+        bag = shuffledIndices(queue.length);
+        if (bag[0] === queuePos && bag.length > 1) {
+          [bag[0], bag[1]] = [bag[1], bag[0]];
+        }
+        bagPos = -1;
+      }
+      bagPos += 1;
+      return startSong(bag[bagPos]);
+    }
+    if (queuePos + 1 >= queue.length) {
+      return false;
+    }
+    return startSong(queuePos + 1);
   };
 
   const finishToIdle = async () => {
@@ -774,6 +863,9 @@ const runService = async (signal: AbortSignal): Promise<void> => {
     status.song = "";
     status.queueIndex = 0;
     status.notesPlayed = 0;
+    status.nextIndex = 0;
+    bag = [];
+    bagPos = 0;
     await persist();
   };
 
@@ -1065,15 +1157,10 @@ const runService = async (signal: AbortSignal): Promise<void> => {
           // Shuffle queues store references, not notes: resolve
           // them here, once, so startSong and the engine below
           // only ever see inline notes.
-          for (const entry of queue) {
-            if (entry.notes.length === 0 && entry.bid !== undefined) {
-              entry.notes = await readBuiltinNotes(entry.bid);
-            } else if (entry.notes.length === 0 && entry.mid) {
-              const mine = await readMySongs();
-              entry.notes = mine.find((m) => m.id === entry.mid)?.notes ?? [];
-            }
-          }
-          queuePos = 0;
+          await resolveQueueRefs(queue);
+          playMode = await readQueueMode();
+          bag = playMode === "shuffle" ? shuffledIndices(queue.length) : [];
+          bagPos = 0;
           bannerStrikes = 0;
           const playSettings = await readSettings();
           if (!playSettings.dndReminded) {
@@ -1088,9 +1175,10 @@ const runService = async (signal: AbortSignal): Promise<void> => {
             const size = landscapeSize(await device.info({ signal }));
             cal = await loadCalibration(size.width, size.height);
             await launchSky(signal);
-            if (await startSong(0)) {
+            const first = playMode === "shuffle" && bag.length > 0 ? bag[0] : 0;
+            if (await startSong(first)) {
               await appendLog(
-                `${stamp()} 开始播放：《${status.song}》（第 1/${queue.length} 首，${status.speed}×）`,
+                `${stamp()} 开始播放：《${status.song}》（第 ${status.queueIndex}/${queue.length} 首，${status.speed}×）`,
               );
             }
           }
@@ -1111,15 +1199,67 @@ const runService = async (signal: AbortSignal): Promise<void> => {
             status.state === "playing" ||
             (status.state as string) === "paused"
           ) {
-            if (queuePos + 1 < queue.length) {
-              queuePos += 1;
-              await startSong(queuePos);
+            if (await advance()) {
               await appendLog(
-                `${stamp()} 下一首：《${status.song}》（第 ${queuePos + 1}/${queue.length} 首）`,
+                `${stamp()} 下一首：《${status.song}》（第 ${status.queueIndex}/${queue.length} 首）`,
               );
             } else {
               await appendLog(`${stamp()} 已是队列最后一首`);
               await finishToIdle();
+            }
+          }
+        } else if (command.cmd === "playindex") {
+          // Tap-to-play (0.4.7): the tapped entry becomes the
+          // current song now. From idle this is a full play start
+          // aimed at the tapped entry; mid-playback it just
+          // re-aims. In shuffle mode the bag re-deals around the
+          // tapped song so it plays first and the rest follow
+          // randomly.
+          const target = command.index ?? -1;
+          if (status.state === "idle") {
+            queue = await readQueue();
+            await resolveQueueRefs(queue);
+            bannerStrikes = 0;
+            if (target >= 0 && target < queue.length) {
+              playMode = await readQueueMode();
+              if (playMode === "shuffle") {
+                bag = [
+                  target,
+                  ...shuffledIndices(queue.length).filter((i) => i !== target),
+                ];
+                bagPos = 0;
+              } else {
+                bag = [];
+                bagPos = 0;
+              }
+              const playSettings = await readSettings();
+              if (!playSettings.dndReminded) {
+                await writeSettings({ ...playSettings, dndReminded: true });
+                await appendLog(
+                  `${stamp()} 提醒（只提醒这一次）：弹琴前先开专注模式/勿扰，免得通知横幅挡住琴键、点错跳出游戏`,
+                );
+              }
+              const size = landscapeSize(await device.info({ signal }));
+              cal = await loadCalibration(size.width, size.height);
+              await launchSky(signal);
+              if (await startSong(target)) {
+                await appendLog(
+                  `${stamp()} 点播：《${status.song}》（第 ${target + 1}/${queue.length} 首，${status.speed}×）`,
+                );
+              }
+            }
+          } else if (target >= 0 && target < queue.length) {
+            if (playMode === "shuffle") {
+              bag = [
+                target,
+                ...shuffledIndices(queue.length).filter((i) => i !== target),
+              ];
+              bagPos = 0;
+            }
+            if (await startSong(target)) {
+              await appendLog(
+                `${stamp()} 点播：《${status.song}》（第 ${target + 1}/${queue.length} 首）`,
+              );
             }
           }
         } else if (command.cmd === "stop") {
@@ -1127,27 +1267,33 @@ const runService = async (signal: AbortSignal): Promise<void> => {
             await appendLog(`${stamp()} 已停止《${status.song}》`);
           }
           await finishToIdle();
-        } else if (command.cmd === "reshuffle") {
-          // Mode switch to shuffle (0.4.3): the action has already
-          // shuffled the pending entries on disk; re-sync the
-          // in-memory queue so a session in progress picks up the
-          // new order. The head of the on-disk queue (everything
-          // up to and including the current song) was preserved,
-          // so queuePos still points at the current song and its
-          // already-built dispatches are untouched. Reference
-          // entries are resolved exactly like at play start.
-          queue = await readQueue();
-          for (const entry of queue) {
-            if (entry.notes.length === 0 && entry.bid !== undefined) {
-              entry.notes = await readBuiltinNotes(entry.bid);
-            } else if (entry.notes.length === 0 && entry.mid) {
-              const mine = await readMySongs();
-              entry.notes = mine.find((m) => m.id === entry.mid)?.notes ?? [];
-            }
+        } else if (command.cmd === "remode" || command.cmd === "reshuffle") {
+          // Mode switch (0.4.7 semantics): the queue file keeps
+          // its alphabetical order either way; the service only
+          // re-aims how it picks the next song. ("reshuffle" is
+          // the pre-0.4.7 name for this command and lands here
+          // too.) Mid-playback, a switch to shuffle anchors the
+          // bag at the current song; a switch back drops the bag.
+          playMode = await readQueueMode();
+          if (
+            (status.state === "playing" ||
+              (status.state as string) === "paused") &&
+            playMode === "shuffle"
+          ) {
+            bag = [
+              queuePos,
+              ...shuffledIndices(queue.length).filter((i) => i !== queuePos),
+            ];
+            bagPos = 0;
+          } else {
+            bag = [];
+            bagPos = 0;
           }
-          status.queueTotal = queue.length;
+          status.nextIndex = peekNextIndex();
           await appendLog(
-            `${stamp()} 随机模式：待播顺序已打乱（队列共 ${queue.length} 首）`,
+            playMode === "shuffle"
+              ? `${stamp()} 随机模式：列表顺序不变，接下来随机挑`
+              : `${stamp()} 顺序模式：按列表顺序播放`,
           );
         } else if (command.cmd === "reloadqueue") {
           // Per-song gear edit (0.4.5): merge only the gear
@@ -1264,11 +1410,9 @@ const runService = async (signal: AbortSignal): Promise<void> => {
             songStartAt + (last.t + TAP_HOLD_MS) / status.speed + 80,
           );
           if (Date.now() >= tailEnds) {
-            if (queuePos + 1 < queue.length) {
-              queuePos += 1;
-              await startSong(queuePos);
+            if (await advance()) {
               await appendLog(
-                `${stamp()} 自动下一首：《${status.song}》（第 ${queuePos + 1}/${queue.length} 首）`,
+                `${stamp()} 自动下一首：《${status.song}》（第 ${status.queueIndex}/${queue.length} 首）`,
               );
             } else {
               await appendLog(`${stamp()} 队列播放完毕`);
@@ -1368,30 +1512,6 @@ const control = (
       return `已发送 ${cmd}（#${seq}，来自 ${caller}）`;
     },
   });
-
-/**
- * Shuffle the pending part of the queue on disk (0.4.3 mode
- * semantics): the entries up to and including the song now
- * playing or paused keep their places — the current song's
- * position never moves — and everything still to come is
- * Fisher-Yates shuffled in place. When nothing is playing the
- * whole queue is "still to come". Returns the queue length.
- */
-const shufflePendingQueue = async (): Promise<number> => {
-  const queue = await readQueue();
-  const status = await readStatus();
-  const keep =
-    (status?.state === "playing" || status?.state === "paused") &&
-    status.queueIndex >= 1
-      ? Math.min(status.queueIndex, queue.length)
-      : 0;
-  for (let i = queue.length - 1; i > keep; i--) {
-    const j = keep + Math.floor(Math.random() * (i - keep + 1));
-    [queue[i], queue[j]] = [queue[j], queue[i]];
-  }
-  await writeQueue(queue);
-  return queue.length;
-};
 
 const queueViewOf = async (): Promise<QueueView> => {
   const queue = await readQueue();
@@ -1688,21 +1808,20 @@ export default defineExtension({
     }),
 
     shuffleplay: defineAction({
-      // 0.4.3: this action's old meaning — shuffle the whole
-      // library into the queue and play — is retired. The play
-      // mode is a playback state now, not a queue source: this
-      // action is kept as an alias of the mode switch so existing
-      // callers land on the new semantics.
-      title: "Switch to shuffle mode (shuffles the queue's pending songs)",
+      // Kept as an alias of the mode switch so existing callers
+      // land on the current semantics. Since 0.4.7 the switch
+      // never reorders the queue: the list stays alphabetical
+      // and the service picks the next song at random instead.
+      title: "Switch to shuffle mode (the queue order does not change)",
       output: report,
       run: async () => {
-        const total = await shufflePendingQueue();
-        if (total === 0) {
+        const queue = await readQueue();
+        if (queue.length === 0) {
           return "播放列表是空的，先加几首歌再开随机";
         }
         await writeQueueMode("shuffle");
-        await sendCommand("reshuffle");
-        return "已切到随机模式：播放列表里还没播的歌已打乱顺序";
+        await sendCommand("remode");
+        return "已切到随机模式：列表顺序不变，播放时随机挑下一首";
       },
     }),
 
@@ -1711,17 +1830,30 @@ export default defineExtension({
       input: report,
       output: queueSchema,
       run: async (mode) => {
-        if (mode === "shuffle") {
-          await shufflePendingQueue();
-          await writeQueueMode("shuffle");
-          await sendCommand("reshuffle");
-        } else {
-          // Back to sequential: only the flag flips — the queue,
-          // including whatever order a shuffle left behind, stays
-          // exactly as it is.
-          await writeQueueMode("normal");
-        }
+        // 0.4.7: the mode is a playback state only — the queue
+        // file keeps its alphabetical order either way; the
+        // service re-aims its next-song pick on "remode".
+        await writeQueueMode(mode === "shuffle" ? "shuffle" : "normal");
+        await sendCommand("remode");
         return queueViewOf();
+      },
+    }),
+
+    queueplay: defineAction({
+      // Tap-to-play (0.4.7): the page's queue rows and the
+      // native playlist both call this with the tapped entry's
+      // position; the service makes it the current song (a full
+      // play start when idle).
+      title: "Play one queued song now",
+      input: intSchema,
+      output: report,
+      run: async (index) => {
+        const queue = await readQueue();
+        if (index < 0 || index >= queue.length) {
+          return "这一首不在播放列表里了";
+        }
+        await sendCommand("playindex", index);
+        return `开始播放：《${queue[index].name}》`;
       },
     }),
 
