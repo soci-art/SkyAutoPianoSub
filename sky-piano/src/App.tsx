@@ -933,18 +933,6 @@ export default function App() {
                 value={`${mineTotal} 首`}
               />
             </NavigationLink>
-            <BlockButton
-              primary
-              label={strings.shuffle}
-              onPress={() =>
-                step("随机播放", async () => {
-                  const message = await piano.shuffleplay();
-                  loadQueue();
-                  refreshStatus(false);
-                  return message ?? "";
-                })
-              }
-            />
           </Section>
 
           <Section title="播放">
@@ -953,13 +941,7 @@ export default function App() {
                 glyph="列"
                 color="#30D158"
                 label="播放列表"
-                value={
-                  nowPlaying
-                    ? "播放中"
-                    : queueMode === "shuffle"
-                      ? "随机列表"
-                      : `${queue.length} 首`
-                }
+                value={nowPlaying ? "播放中" : `${queue.length} 首`}
               />
             </NavigationLink>
             <BlockButton
@@ -1060,11 +1042,12 @@ export default function App() {
                       const a = await piano.addshortcut("pauseresume");
                       const b = await piano.addshortcut("next");
                       const c = await piano.addshortcut("stop");
+                      const d = await piano.addshortcut("switchsong");
                       // While the import links are unready, all
-                      // three replies are the same sentence — say
+                      // four replies are the same sentence — say
                       // it once, not three times (same fix as the
                       // native side).
-                      return [...new Set([a, b, c].filter(Boolean))].join("；");
+                      return [...new Set([a, b, c, d].filter(Boolean))].join("；");
                     })
                   }
                 />
@@ -1086,8 +1069,14 @@ export default function App() {
                     step("添加快捷指令", () => piano.addshortcut("stop"))
                   }
                 />
+                <BlockButton
+                  label="添加「切换歌曲」"
+                  onPress={() =>
+                    step("添加快捷指令", () => piano.addshortcut("switchsong"))
+                  }
+                />
                 <Text>
-                  绑定路径：设置 → 辅助功能 → 触控 → 辅助触控 → 自定义操作（单点＝暂停/继续、轻点两下＝下一首、长按＝停止）。
+                  绑定路径：设置 → 辅助功能 → 触控 → 辅助触控 → 自定义操作（单点＝暂停/继续、轻点两下＝下一首、长按＝切换歌曲）。
                 </Text>
                 <BlockButton
                   label="自动前往辅助触控（需已配对）"
@@ -1333,11 +1322,7 @@ export default function App() {
             modifiers={[navigationTitle("播放列表")]}
           >
             <Section
-              title={
-                queueMode === "shuffle"
-                  ? `共 ${queue.length} 首 · 随机播放 · 按字母排序 · 左划删除`
-                  : `共 ${queue.length} 首 · 按顺序播放 · 按字母排序 · 左划删除`
-              }
+              title={`共 ${queue.length} 首 · 按顺序播放 · 按字母排序 · 左划删除`}
             >
               {queue.length === 0 ? <Text>{strings.queueEmpty}</Text> : null}
               <ListForEach
@@ -1374,15 +1359,6 @@ export default function App() {
                             播放中
                           </Text>
                         ) : null}
-                        <Button
-                          label="播放"
-                          onPress={() =>
-                            step("点播", async () => {
-                              const answer = await piano.queueplay(index);
-                              return answer ?? `开始播放：《${song.name}》`;
-                            })
-                          }
-                        />
                       </HStack>
                       <Picker
                         selection={

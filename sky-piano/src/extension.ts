@@ -1,6 +1,6 @@
 import * as accessibility from "@swipt/api/accessibility";
 import * as device from "@swipt/api/device";
-import { requestValue } from "@swipt/api/app-intents";
+import { requestDisambiguation, requestValue } from "@swipt/api/app-intents";
 import { Client } from "@swipt/api/http";
 import * as input from "@swipt/api/input";
 import { defineAction, defineExtension, type Schema } from "@swipt/api/swiplet";
@@ -618,10 +618,17 @@ interface ParsedSong {
   notes: number[];
 }
 
+/** A leading BOM (U+FEFF) — a UTF-8 BOM, or a UTF-16LE BOM. */
+const stripBom = (text: string): string =>
+  text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+
 const parseSheetText = (text: string): ParsedSong[] | string => {
+  // A leading BOM makes JSON.parse throw — strip it first (a file
+  // saved with a BOM, or a BOM'd paste from the clipboard).
+  const clean = stripBom(text);
   let data: unknown;
   try {
-    data = JSON.parse(text);
+    data = JSON.parse(clean);
   } catch {
     return "内容不是能解析的 JSON";
   }
@@ -673,12 +680,15 @@ const base64ToBytes = (text: string): Uint8Array => {
 };
 
 const decodeSheetBytes = (bytes: Uint8Array): string => {
-  const utf8 = new TextDecoder("utf-8").decode(bytes);
+  // Strip a UTF-8 BOM before the trial parse: without this a BOM'd
+  // file fails JSON.parse here and falls through to the UTF-16LE
+  // decode, which turns it into garbage ("内容不是能解析的 JSON").
+  const utf8 = stripBom(new TextDecoder("utf-8").decode(bytes));
   try {
     JSON.parse(utf8);
     return utf8;
   } catch {
-    return new TextDecoder("utf-16le").decode(bytes);
+    return stripBom(new TextDecoder("utf-16le").decode(bytes));
   }
 };
 
@@ -1215,6 +1225,42 @@ const runService = async (signal: AbortSignal): Promise<void> => {
               await appendLog(`${stamp()} 已是队列最后一首`);
               await finishToIdle();
             }
+          } else if (status.state === "idle") {
+            // Manual switch after a song ended (Grace,
+            // 2026-12-10): the tail check stops at idle instead
+            // of auto-advancing, and 下一首 continues from the
+            // finished song — finishToIdle keeps queuePos, and
+            // advance() in shuffle mode re-deals the bag itself.
+            // The queue is still in memory from the play start;
+            // only a service that never played re-reads it (plus
+            // its mode and refs) here. A service that never
+            // played has no finished song to continue from, so
+            // 下一首 starts the first song instead of skipping
+            // it (advance() from the default queuePos 0 would
+            // play the second). Calibration and Sky are
+            // re-asserted like a fresh play start so the next
+            // song actually sounds.
+            let fresh = false;
+            if (queue.length === 0) {
+              queue = await readQueue();
+              await resolveQueueRefs(queue);
+              playMode = await readQueueMode();
+              fresh = true;
+            }
+            if (queue.length === 0) {
+              await appendLog(`${stamp()} 播放列表是空的`);
+            } else {
+              const size = landscapeSize(await device.info({ signal }));
+              cal = await loadCalibration(size.width, size.height);
+              await launchSky(signal);
+              if (await (fresh ? startSong(0) : advance())) {
+                await appendLog(
+                  `${stamp()} 下一首：《${status.song}》（第 ${status.queueIndex}/${queue.length} 首）`,
+                );
+              } else {
+                await appendLog(`${stamp()} 已是队列最后一首`);
+              }
+            }
           }
         } else if (command.cmd === "playindex") {
           // Tap-to-play (0.4.7): the tapped entry becomes the
@@ -1412,20 +1458,17 @@ const runService = async (signal: AbortSignal): Promise<void> => {
         }
         if (dispatchIdx >= dispatches.length && dispatches.length > 0) {
           // Song finished once the queue has drained past the tail.
+          // No auto-advance (Grace, 2026-12-10): playback stops
+          // here and waits — the user switches to the next song
+          // manually with 下一首, which works from idle now.
           const last = dispatches[dispatches.length - 1];
           const tailEnds = Math.max(
             hostFreeAt + 40,
             songStartAt + (last.t + TAP_HOLD_MS) / status.speed + 80,
           );
           if (Date.now() >= tailEnds) {
-            if (await advance()) {
-              await appendLog(
-                `${stamp()} 自动下一首：《${status.song}》（第 ${status.queueIndex}/${queue.length} 首）`,
-              );
-            } else {
-              await appendLog(`${stamp()} 队列播放完毕`);
-              await finishToIdle();
-            }
+            await appendLog(`${stamp()} 队列播放完毕`);
+            await finishToIdle();
             await persist();
           }
         }
@@ -1865,6 +1908,81 @@ export default defineExtension({
       },
     }),
 
+    getqueuelist: defineAction({
+      // Build 11 (Grace, 2026-12-10): the dot long-press IS this action —
+      // one shortcut step, no chain. It shows the queue as a dialog and
+      // plays the song she taps; cancelling leaves playback alone.
+      title: "取播放列表",
+      expose: ["shortcuts"],
+      output: report,
+      run: async () => {
+        const queue = await readQueue();
+        if (queue.length === 0) {
+          return "播放列表是空的，先加几首歌";
+        }
+        try {
+          const chosen = await requestDisambiguation(
+            queue.map((entry) => entry.name),
+            "选一首来弹",
+          );
+          const index = queue.findIndex((entry) => entry.name === chosen);
+          if (index < 0) {
+            return `播放列表里没有《${chosen}》`;
+          }
+          await sendCommand("playindex", index);
+          return `开始播放：《${queue[index].name}》`;
+        } catch (error) {
+          if (error instanceof Error && error.name === "AbortError") {
+            return "没选歌，不换。";
+          }
+          throw error;
+        }
+      },
+    }),
+
+    playsong: defineAction({
+      // Build 11 (Grace, 2026-12-10): no longer a Shortcuts action —
+      // the picker dialog (getqueuelist) plays the tapped song itself.
+      // The action stays for internal callers.
+      title: "切换到指定歌曲",
+      input: report,
+      output: report,
+      run: async (text) => {
+        const queue = await readQueue();
+        if (queue.length === 0) {
+          return "播放列表是空的，先加几首歌再切歌";
+        }
+        const trimmed = (text ?? "").trim();
+        const numbered = trimmed.match(/^(\d+)[\t.、\s]+/);
+        let index = -1;
+        if (numbered) {
+          index = parseInt(numbered[1], 10) - 1;
+        } else if (/^\d+$/.test(trimmed)) {
+          index = parseInt(trimmed, 10) - 1;
+        } else {
+          index = queue.findIndex((entry) => entry.name === trimmed);
+        }
+        if (index < 0 || index >= queue.length) {
+          return `播放列表里没有《${trimmed}》`;
+        }
+        await sendCommand("playindex", index);
+        return `开始播放：《${queue[index].name}》`;
+      },
+    }),
+
+    entergame: defineAction({
+      // Build 12 (Grace, 2026-12-10): the Console's 进入游戏 button
+      // jumps to Sky without starting playback. The app has no
+      // bundle-ID launch API and Sky's URL scheme is unverified, so
+      // this reuses the play path's own launchSky (host launches by
+      // bundle ID). Not a Shortcuts action — the app calls it.
+      title: "Switch to the Sky app without playing",
+      output: report,
+      run: async (_, { signal }) => {
+        return await launchSky(signal);
+      },
+    }),
+
     gotoassistive: defineAction({
       title: "Open Settings and navigate to AssistiveTouch",
       output: report,
@@ -1930,9 +2048,18 @@ export default defineExtension({
           pauseresume: "",
           next: "",
           stop: "",
+          switchsong: "",
         };
         const url = links[which] ?? "";
         if (!url) {
+          // Build 11: the song-picker shortcut is one step — the
+          // 取播放列表 action itself shows the queue dialog and
+          // plays the tapped song. No chain, no second action.
+          if (which === "switchsong") {
+            return (await dataFileExists("APP_EDITION"))
+              ? "导入链接还没备好——先在「快捷指令」App 里手动建：只加一步，动作选「运行弹琴操作」再选「取播放列表」，长按小圆点时它会直接弹出播放队列，点一首就弹"
+              : "导入链接还没备好——先在「快捷指令」App 里手动建：只加一步，动作选「运行 Swiplet 动作」再选「取播放列表」，长按小圆点时它会直接弹出播放队列，点一首就弹";
+          }
           return (await dataFileExists("APP_EDITION"))
             ? "导入链接还没备好——先在「快捷指令」App 里手动建：动作选「运行弹琴操作」，再选对应的小圆点动作"
             : "导入链接还没备好——先在「快捷指令」App 里手动建：动作选「运行 Swiplet 动作」，再选对应的小圆点动作";
@@ -2042,7 +2169,7 @@ export default defineExtension({
     }),
 
     next: control("next", "下一首", true),
-    stop: control("stop", "停止播放", true),
+    stop: control("stop", "停止播放", false),
 
     clipboard: defineAction({
       title: "Import a sheet from the pasteboard into my library",

@@ -8,7 +8,7 @@
     "currentVersion": "Version",
     "detect": "Recognize key positions",
     "dot": "In-game control (AssistiveTouch)",
-    "dotBody": "Tap the dot: pause / resume. Double-tap: next song. Long-press: stop. Bind each gesture to a Shortcut in Settings, Accessibility, Touch, AssistiveTouch. Park the dot in a screen corner, never over the keys.",
+    "dotBody": "Tap the dot: pause / resume. Double-tap: next song. Long-press: switch song. Bind each gesture to a Shortcut in Settings, Accessibility, Touch, AssistiveTouch. Park the dot in a screen corner, never over the keys.",
     "file": "Import from a local file",
     "importTitle": "Import sheets",
     "library": "My library",
@@ -22,7 +22,7 @@
     "title": "SkyAutoPiano",
     "tutorial": "Tutorial",
     "update": "Check for updates (GitHub)",
-    "version": "0.2.8",
+    "version": "0.3.0",
     "shuffle": "Shuffle play"
   },
   "zh-Hans": {
@@ -34,7 +34,7 @@
     "currentVersion": "当前版本",
     "detect": "识别按键位置",
     "dot": "游戏内控制（小圆点）",
-    "dotBody": "单点圆点：暂停 / 继续；双点：下一首；长按：停止。在系统「设置 → 辅助功能 → 触控 → 辅助触控」里各绑一个快捷指令即可，弹琴时不用切回本页。圆点请停在屏幕角落，别压在琴键上。",
+    "dotBody": "单点圆点：暂停 / 继续；双点：下一首；长按：切换歌曲。在系统「设置 → 辅助功能 → 触控 → 辅助触控」里各绑一个快捷指令即可，弹琴时不用切回本页。圆点请停在屏幕角落，别压在琴键上。",
     "file": "从本地文件导入",
     "importTitle": "导入曲谱",
     "library": "我的曲库",
@@ -48,7 +48,7 @@
     "title": "SkyAutoPiano",
     "tutorial": "使用教程",
     "update": "检测更新（GitHub）",
-    "version": "0.2.8",
+    "version": "0.3.0",
     "shuffle": "随机播放"
   }
 }
