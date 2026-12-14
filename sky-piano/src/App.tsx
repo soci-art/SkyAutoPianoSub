@@ -42,6 +42,7 @@ import { dataDirectory } from "@swipt/api/file-system";
 import { Client } from "@swipt/api/http";
 
 import locales from "../locales.json";
+import packageJson from "../package.json";
 import type extension from "./extension";
 import type { Calibration } from "./keys";
 
@@ -56,7 +57,10 @@ const strings: typeof locales.en = Object.assign(
 
 const piano = actions<typeof extension>();
 
-const VERSION = "0.4.6";
+// 1.0.4 (C-M17/D6): the version has ONE source — package.json
+// (same as extension.ts); the hardcoded "0.4.6" used to disagree
+// with the built package and cry wolf on update checks.
+const VERSION = packageJson.version;
 const LIST_LIMIT = 30;
 
 // Grace's fixed source order for every GitHub request (set by her
@@ -285,7 +289,7 @@ export default function App() {
   // Formal version 0.2.2. Main page: status, import, library entry
   // rows, play entry row + transport buttons, speed, dot help. The
   // libraries and the full queue live on second-level pages
-  // (NavigationLink/Destination, same pattern as the tutorial).
+  // (NavigationLink/Destination, same pattern as the other pages).
   // Built-in library page is search-only (no default listing);
   // deletions use the native SwipeActions component - the one new
   // component in this build, isolated to delete affordances so a
@@ -715,12 +719,6 @@ export default function App() {
         <List
           modifiers={[navigationTitle(strings.title)]}
         >
-          <Section>
-            <NavigationLink value="tutorial">
-              <Text>{strings.tutorial}</Text>
-            </NavigationLink>
-          </Section>
-
           <Section title={strings.status}>
             <Toggle
               label={strings.player}
@@ -1091,56 +1089,13 @@ export default function App() {
           <BottomSpacer />
         </List>
 
-        <NavigationDestination value="tutorial">
-          <List
-            modifiers={[navigationTitle(strings.tutorial)]}
-          >
-            <Section title="准备">
-              <Text>
-                {isApp
-                  ? "1. 打开 LocalDevVPN，确认已连接；回到本页打开「播放服务」开关。"
-                  : "1. 打开 LocalDevVPN，确认 Swipt 已连接；回到本页打开「播放服务」开关。"}
-              </Text>
-              <Text>
-                2. 打开光遇，走到钢琴前拿出乐器，让 15 个键完整显示在屏幕上。
-              </Text>
-            </Section>
-            <Section title="校准（第一次必做）">
-              <Text>
-                3. 回到本页点「识别按键位置」，识别完先看它逐个试弹 15
-                个键，全对上了再点「保存识别到的坐标」。
-              </Text>
-            </Section>
-            <Section title="选歌与播放">
-              <Text>
-                4. 在内置曲库或我的曲库里点歌加入队列；自己的谱可用剪贴板或本地文件导入（只收未加密的
-                Sky Studio JSON）。
-              </Text>
-              <Text>
-                5. 点「开始播放」后切回光遇，服务会在游戏里自己弹，不用停在本页。
-              </Text>
-            </Section>
-            <Section title="小圆点（游戏里控制）">
-              <Text>
-                {isApp
-                  ? "6. 先在「快捷指令」App 里建三个快捷指令：动作都选「运行弹琴操作」，分别选光遇弹琴的暂停/继续、下一首、停止。再去系统设置 → 辅助功能 → 触控 → 辅助触控：打开小圆点，把「单点」绑暂停/继续、「轻点两下」绑下一首、「长按」绑停止。"
-                  : "6. 先在「快捷指令」App 里建三个快捷指令：动作都选「运行 Swiplet 动作」，分别选光遇弹琴的暂停/继续、下一首、停止。再去系统设置 → 辅助功能 → 触控 → 辅助触控：打开小圆点，把「单点」绑暂停/继续、「轻点两下」绑下一首、「长按」绑停止。"}
-              </Text>
-              <Text>
-                7. 弹琴时把小圆点拖到屏幕角落，别压在琴键上。
-              </Text>
-            </Section>
-            <Section title="更新">
-              <Text>
-                {isApp
-                  ? "8. 状态区的「检测更新」会连 GitHub 检查有没有新版 App（带国内直连镜像兜底）；曲库随 App 一起更新。提示有新版时，按提示去发行版页面下载新版安装包。"
-                  : "8. 状态区的「检测更新」和曲库的「检测曲库更新」都连 GitHub（带国内直连镜像兜底）；提示有新版时，去 Swipt 的仓库页刷新订阅即可更新。"}
-              </Text>
-            </Section>
-            <BottomSpacer />
-          </List>
-        </NavigationDestination>
-
+        {/* 1.0.4 (C-M18/D5): the tutorial page is deleted in full
+            (its entry link on the main page and its destination
+            here): it told users to build a "stop" shortcut that
+            does not exist as a Shortcuts action (stop is not
+            exposed), so the tutorial could not be followed. No
+            replacement text — Grace decided to delete the page,
+            not to expose stop. */}
         <NavigationDestination value="builtinlib">
           {isApp ? (
             <List

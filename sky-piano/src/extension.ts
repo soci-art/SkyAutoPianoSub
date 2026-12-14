@@ -17,7 +17,12 @@ import {
   runDetect,
   saveCalibration,
 } from "./recognition";
-import { landscapeSize, launchSky } from "./sky";
+import {
+  ensureSkyForeground,
+  findSkyBundleId,
+  landscapeSize,
+  launchSky,
+} from "./sky";
 import {
   readBuiltinIndex,
   readBuiltinNotes,
@@ -43,6 +48,8 @@ import {
   type QueueMode,
   dataFileExists,
 } from "./storage";
+
+import packageJson from "../package.json";
 
 /**
  * SkyAutoPiano 0.4.5 - three acceptance items. (1) Recognition
@@ -150,7 +157,14 @@ import {
  * confirm-before-save gate, dual update checks over the mirrors.
  */
 
-const VERSION = "0.4.6";
+// 1.0.4 (C-M17/D6): the version has ONE source — package.json.
+// It used to be a hardcoded "0.4.6" here while package.json said
+// 0.4.14, so the plugin's update check always cried wolf. The
+// bundler inlines the JSON at build time (same as App.tsx's
+// locales.json import); the built manifest is generated from the
+// same package.json by the swipt CLI, so code, manifest and
+// locales can no longer drift apart.
+const VERSION = packageJson.version;
 const FEED_URL =
   "https://github.com/soci-art/SkyAutoPianoSub/releases/latest/download/swiplets.json";
 const HOT_URL =
@@ -346,6 +360,24 @@ const gearOf = (entry: QueueEntry): number | undefined =>
   entry.gear === 0.8 || entry.gear === 1 || entry.gear === 1.25
     ? entry.gear
     : undefined;
+
+/**
+ * Identity of a queue entry (1.0.4, C-L21/C-M14): reference
+ * entries match by their library id (bid/mid); inline entries
+ * by name + source. Never by position alone — positions shift
+ * whenever a song is deleted or added, which used to merge a
+ * gear onto the wrong song and resume playback from the wrong
+ * song after a disk re-read.
+ */
+const sameQueueEntry = (a: QueueEntry, b: QueueEntry): boolean => {
+  if (a.bid !== undefined && b.bid !== undefined) {
+    return a.bid === b.bid;
+  }
+  if (a.mid !== undefined && b.mid !== undefined) {
+    return a.mid === b.mid;
+  }
+  return a.name === b.name && a.source === b.source;
+};
 
 const fileImportSchema: Schema<{ name: string; data: string }> = {
   "~standard": {
@@ -555,7 +587,15 @@ const freshStatus = (): PlayerStatus => ({
 
 /** Append one line to the shared log inside the status file. */
 const appendLog = async (line: string) => {
-  const status = (await readStatus()) ?? freshStatus();
+  // Logging must never break the caller — and never throw
+  // itself: a damaged status file (C-H2) reads as an error now,
+  // so fall back to a fresh status instead of propagating it.
+  let status: PlayerStatus;
+  try {
+    status = (await readStatus()) ?? freshStatus();
+  } catch {
+    status = freshStatus();
+  }
   status.log = [...status.log.slice(-7), line];
   try {
     await writeStatus(status);
@@ -563,6 +603,18 @@ const appendLog = async (line: string) => {
     // Logging must never break the caller.
   }
 };
+
+/**
+ * One in-process writer for command.json (1.0.4, C-M13): every
+ * sendCommand chains onto the previous one, so the whole
+ * read-modify-write (read seq, +1, write) runs as one
+ * uninterrupted critical section. Two fast taps used to read
+ * the same seq in the await gap and the later write silently
+ * overwrote the earlier command; both callers still got a
+ * success reply. A failed link in the chain never blocks the
+ * next command (the chain always settles).
+ */
+let commandChain: Promise<unknown> = Promise.resolve();
 
 const sendCommand = async (
   cmd:
@@ -577,15 +629,22 @@ const sendCommand = async (
     | "remode",
   index?: number,
 ) => {
-  const previous = await readCommand();
-  const seq = (previous?.seq ?? 0) + 1;
-  await writeCommand({
-    seq,
-    cmd,
-    at: Date.now(),
-    ...(index !== undefined ? { index } : {}),
+  const task = commandChain.then(async () => {
+    const previous = await readCommand();
+    const seq = (previous?.seq ?? 0) + 1;
+    await writeCommand({
+      seq,
+      cmd,
+      at: Date.now(),
+      ...(index !== undefined ? { index } : {}),
+    });
+    return seq;
   });
-  return seq;
+  commandChain = task.then(
+    () => undefined,
+    () => undefined,
+  );
+  return task;
 };
 
 const fmtDuration = (ms: number): string => {
@@ -622,6 +681,16 @@ interface ParsedSong {
 const stripBom = (text: string): string =>
   text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
 
+/**
+ * Upper bound for a note's sheet time (1.0.4, C-L19/K1, shared
+ * with the Go touch side): 600,000 ms (10 minutes), derived from
+ * the shipped library's longest song (534,264 ms) — it covers
+ * every real song and nothing a real song can contain. A larger
+ * value used to sail through import and then sit silent in the
+ * host queue for up to an hour; it is rejected at import now.
+ */
+const MAX_SHEET_TIME_MS = 600_000;
+
 const parseSheetText = (text: string): ParsedSong[] | string => {
   // A leading BOM makes JSON.parse throw — strip it first (a file
   // saved with a BOM, or a BOM'd paste from the clipboard).
@@ -652,6 +721,9 @@ const parseSheetText = (text: string): ParsedSong[] | string => {
       const time = Number(note?.time);
       if (!match || !Number.isFinite(time) || time < 0) {
         return `有一条音符看不懂（key=${String(note?.key)}），整份谱没收`;
+      }
+      if (time > MAX_SHEET_TIME_MS) {
+        return `有一条音符的时间超出 10 分钟（time=${String(note?.time)}），整份谱没收`;
       }
       const key = parseInt(match[2], 10);
       if (key > 14) {
@@ -696,20 +768,29 @@ const decodeSheetBytes = (bytes: Uint8Array): string => {
 const importSongs = async (parsed: ParsedSong[]): Promise<string> => {
   const mine = await readMySongs();
   const added: string[] = [];
+  // 1.0.4 (C-L20): a same-name import no longer overwrites the
+  // whole existing entry. It lands as a distinct song with a
+  // numbered name —《夜曲（2）》— so the old song stays playable
+  // (queue entries point at it by id) and the new one is not
+  // silently lost. To replace a song, delete the old one first
+  // and then import; re-import-to-update is gone with the
+  // overwrite.
+  const taken = new Set(mine.map((s) => s.name));
   for (const song of parsed) {
-    const existing = mine.findIndex((s) => s.name === song.name);
+    let name = song.name;
+    let n = 2;
+    while (taken.has(name)) {
+      name = `${song.name}（${n}）`;
+      n += 1;
+    }
+    taken.add(name);
     const entry: MySong = {
       id: `m${Date.now()}-${Math.floor(Math.random() * 1e6)}`,
-      name: song.name,
+      name,
       notes: song.notes,
     };
-    if (existing >= 0) {
-      entry.id = mine[existing].id;
-      mine[existing] = entry;
-    } else {
-      mine.push(entry);
-    }
-    added.push(`《${song.name}》${song.notes.length / 2} 音`);
+    mine.push(entry);
+    added.push(`《${name}》${song.notes.length / 2} 音`);
   }
   await writeMySongs(mine);
   return added.join("、");
@@ -766,8 +847,9 @@ const runService = async (signal: AbortSignal): Promise<void> => {
   // Play mode as the service tracks it (0.4.7): in shuffle mode
   // the next song comes from `bag`, a shuffled order of queue
   // indices dealt in memory. The queue file is alphabetical and
-  // is never reordered for playback.
-  let playMode: QueueMode = "normal";
+  // is never reordered for playback. Starts as shuffle (1.0.4(2):
+  // the default); re-read from storage on play/next.
+  let playMode: QueueMode = "shuffle";
   let bag: number[] = [];
   let bagPos = 0;
   let groups: Group[] = [];
@@ -816,8 +898,14 @@ const runService = async (signal: AbortSignal): Promise<void> => {
 
   // Reference entries (bid/mid, no notes) resolve to inline
   // notes once, here, so startSong only ever sees notes.
+  // A queue file with a malformed entry (notes missing instead
+  // of an array, C-H1) resolves through its reference instead
+  // of throwing on `.length` and killing the play command.
   const resolveQueueRefs = async (entries: QueueEntry[]) => {
     for (const entry of entries) {
+      if (!Array.isArray(entry.notes)) {
+        entry.notes = [];
+      }
       if (entry.notes.length === 0 && entry.bid !== undefined) {
         entry.notes = await readBuiltinNotes(entry.bid);
       } else if (entry.notes.length === 0 && entry.mid) {
@@ -832,12 +920,36 @@ const runService = async (signal: AbortSignal): Promise<void> => {
     if (!entry) {
       return false;
     }
+    groups = groupNotes(entry.notes);
+    // 1.0.4 (C-M11): a song with no notes never becomes
+    // "playing" — it used to sit there forever, silent, because
+    // the tail check requires dispatches.length > 0. Skip it
+    // (the caller walks on to the next song) and say so in the
+    // log instead of "开始播放". This check runs BEFORE any
+    // mutation below: refusing an empty song must not abort the
+    // song currently playing, move queuePos, or change the
+    // speed — a mid-playback tap on an empty song leaves the
+    // current song playing untouched.
+    if (groups.length === 0) {
+      await appendLog(
+        `${stamp()} 《${entry.name}》没有音符，跳过不弹`,
+      );
+      return false;
+    }
+    // 1.0.4 (C-M16): a new song cancels the previous song's
+    // submitted calls — the old controller is aborted here, so
+    // no old dispatch can sound over the new song's opening.
+    songAbort.abort();
+    songAbort = new AbortController();
+    // The host queue drains with the old song: a stale drain
+    // moment would otherwise hold the new song's first calls
+    // back (finishToIdle resets it the same way on stop).
+    hostFreeAt = 0;
     queuePos = index;
     const settings = await readSettings();
     // A per-song gear (0.4.5) overrides the global speed for
     // this song only; no gear means the global speed rules.
     status.speed = gearOf(entry) ?? settings.speed;
-    groups = groupNotes(entry.notes);
     groupIdx = 0;
     dispatches = buildDispatches(groups);
     dispatchIdx = 0;
@@ -876,7 +988,35 @@ const runService = async (signal: AbortSignal): Promise<void> => {
     return startSong(queuePos + 1);
   };
 
+  /**
+   * Start the first playable song at or after `first` (1.0.4,
+   * C-M11): startSong refuses 0-note songs, so walk forward
+   * with advance() instead of stranding playback on an empty
+   * song. Bounded by the queue length — a queue of nothing but
+   * empty songs ends after one pass, it never re-deals forever.
+   */
+  const startNextPlayable = async (first: number): Promise<boolean> => {
+    if (await startSong(first)) {
+      return true;
+    }
+    for (let n = 0; n < queue.length; n++) {
+      if (await advance()) {
+        return true;
+      }
+    }
+    return false;
+  };
+
   const finishToIdle = async () => {
+    // 1.0.4 (C-M16): stopping cancels the submitted calls and
+    // clears the pipeline state — an old dispatch must not
+    // sound after the stop, and a stale hostFreeAt must not
+    // hold the next song's first calls back.
+    songAbort.abort();
+    songAbort = new AbortController();
+    hostFreeAt = 0;
+    dispatches = [];
+    dispatchIdx = 0;
     status.state = "idle";
     status.song = "";
     status.queueIndex = 0;
@@ -1002,6 +1142,18 @@ const runService = async (signal: AbortSignal): Promise<void> => {
 
   let dispatches: Dispatch[] = [];
   let dispatchIdx = 0;
+  /**
+   * Per-song cancellation (1.0.4, C-M16): submitDispatch hands
+   * its host calls this signal, so starting a new song or
+   * stopping aborts the previous song's in-flight calls. The
+   * service's own signal still aborts everything on shutdown —
+   * submitDispatch combines the two. Declared here (not beside
+   * lastCmdReadAt / lastBannerCheckAt): the patch script
+   * (scripts/engine/patch-sky-piano.py) anchors on those three
+   * lines being consecutive, and anything between them breaks
+   * its banner-check edit.
+   */
+  let songAbort = new AbortController();
 
   // Send one dispatch. A single press goes out as a tap; anything
   // else is one touch() with one finger per lane. Every finger's
@@ -1117,6 +1269,10 @@ const runService = async (signal: AbortSignal): Promise<void> => {
     if (!activeCal || dispatch.lanes.length === 0) {
       return;
     }
+    // 1.0.4 (C-M16): the call dies with the song — a new song
+    // or a stop aborts the song signal, a service shutdown
+    // aborts the service signal; either one ends the call.
+    const callSignal = AbortSignal.any([signal, songAbort.signal]);
     const sentAt = Date.now();
     const dur = playDurOf(dispatch);
     const done = (async () => {
@@ -1126,7 +1282,7 @@ const runService = async (signal: AbortSignal): Promise<void> => {
       );
       if (dispatch.lanes.length === 1 && totalPresses === 1) {
         await input.tap(keyPoint(activeCal, dispatch.lanes[0].key), {
-          signal,
+          signal: callSignal,
         });
         return;
       }
@@ -1140,7 +1296,7 @@ const runService = async (signal: AbortSignal): Promise<void> => {
         }
         return samples;
       });
-      await input.touch(fingers, { signal });
+      await input.touch(fingers, { signal: callSignal });
     })();
     done
       .then(() => {
@@ -1152,6 +1308,39 @@ const runService = async (signal: AbortSignal): Promise<void> => {
         }
       })
       .catch(() => undefined);
+  };
+
+  /**
+   * Walk forward past 0-note songs (1.0.4, C-M11): advance()
+   * alone stops at the first empty song and reports the queue
+   * as finished. Bounded by the queue length, so a queue of
+   * nothing but empty songs ends after one pass.
+   */
+  const advanceToPlayable = async (): Promise<boolean> => {
+    for (let n = 0; n < queue.length; n++) {
+      if (await advance()) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  /**
+   * Checkpoint (1.0.4, C-L22): the play branches below await
+   * device.info / loadCalibration / ensureSkyForeground — up to
+   * two launch waits when the game is cold — while the loop is
+   * parked inside them and stop/pause cannot be read. After
+   * each such await the branch asks whether a newer command
+   * arrived meanwhile; if one did, the branch skips starting
+   * the song and the loop picks that command up on the next
+   * pass instead of playing a song the user already stopped.
+   * The check never bypasses ensureSkyForeground — it runs
+   * after it returns, and a superseded branch still leaves the
+   * game in front.
+   */
+  const commandSuperseded = async (seenSeq: number): Promise<boolean> => {
+    const latest = await readCommand().catch(() => null);
+    return latest !== null && latest.seq !== seenSeq;
   };
 
   while (!signal.aborted) {
@@ -1192,12 +1381,21 @@ const runService = async (signal: AbortSignal): Promise<void> => {
           } else {
             const size = landscapeSize(await device.info({ signal }));
             cal = await loadCalibration(size.width, size.height);
-            await launchSky(signal);
+            await ensureSkyForeground(signal);
             const first = playMode === "shuffle" && bag.length > 0 ? bag[0] : 0;
-            if (await startSong(first)) {
+            // 1.0.4 (C-L22): a stop/next that arrived during the
+            // awaits above wins — do not start a song the user
+            // already stopped. The loop reads it next pass.
+            if (await commandSuperseded(command.seq)) {
+              await appendLog(
+                `${stamp()} 开始播放前收到新命令，这次不播（等新命令处理）`,
+              );
+            } else if (await startNextPlayable(first)) {
               await appendLog(
                 `${stamp()} 开始播放：《${status.song}》（第 ${status.queueIndex}/${queue.length} 首，${status.speed}×）`,
               );
+            } else {
+              await appendLog(`${stamp()} 队列里没有能弹的歌（全是空谱）`);
             }
           }
         } else if (command.cmd === "pause" && status.state === "playing") {
@@ -1210,14 +1408,38 @@ const runService = async (signal: AbortSignal): Promise<void> => {
           command.cmd === "resume" &&
           (status.state as string) === "paused"
         ) {
-          songStartAt = Date.now() + 300 - pausedSongPosMs / status.speed;
-          status.state = "playing";
+          // 1.0.3(3): resume re-starts note submission, so it
+          // gets the same front check — a pause is exactly when
+          // the game can lose the front to another app. The
+          // re-anchor below is computed after this returns, so
+          // the +300 ms head start is not eaten by the check.
+          await ensureSkyForeground(signal);
+          // 1.0.4 (C-L22): a stop that arrived during the check
+          // wins — stay paused and let the loop handle it.
+          if (await commandSuperseded(command.seq)) {
+            await appendLog(
+              `${stamp()} 继续播放前收到新命令，这次不继续（等新命令处理）`,
+            );
+          } else {
+            songStartAt = Date.now() + 300 - pausedSongPosMs / status.speed;
+            status.state = "playing";
+          }
         } else if (command.cmd === "next") {
           if (
             status.state === "playing" ||
             (status.state as string) === "paused"
           ) {
-            if (await advance()) {
+            // 1.0.3(3): mid-playback next had no front check —
+            // the next song's touches went out even when another
+            // app was in front. Bring the game forward first.
+            await ensureSkyForeground(signal);
+            // 1.0.4 (C-L22): a newer command (e.g. stop) that
+            // arrived during the check wins — do not advance.
+            if (await commandSuperseded(command.seq)) {
+              await appendLog(
+                `${stamp()} 下一首前收到新命令，这次不切（等新命令处理）`,
+              );
+            } else if (await advanceToPlayable()) {
               await appendLog(
                 `${stamp()} 下一首：《${status.song}》（第 ${status.queueIndex}/${queue.length} 首）`,
               );
@@ -1231,29 +1453,43 @@ const runService = async (signal: AbortSignal): Promise<void> => {
             // of auto-advancing, and 下一首 continues from the
             // finished song — finishToIdle keeps queuePos, and
             // advance() in shuffle mode re-deals the bag itself.
-            // The queue is still in memory from the play start;
-            // only a service that never played re-reads it (plus
-            // its mode and refs) here. A service that never
-            // played has no finished song to continue from, so
-            // 下一首 starts the first song instead of skipping
-            // it (advance() from the default queuePos 0 would
-            // play the second). Calibration and Sky are
-            // re-asserted like a fresh play start so the next
-            // song actually sounds.
-            let fresh = false;
-            if (queue.length === 0) {
-              queue = await readQueue();
-              await resolveQueueRefs(queue);
-              playMode = await readQueueMode();
-              fresh = true;
+            // 1.0.4 (C-M14): the disk queue is ALWAYS re-read
+            // here, like play/playindex do — the old code only
+            // re-read when the in-memory queue was empty, so a
+            // queue cleared or edited on disk after the song
+            // ended still played its stale in-memory songs.
+            // queuePos is re-anchored onto the finished song's
+            // identity (C-L21's sameQueueEntry): if that song is
+            // gone from disk, anchor is -1 and advance() starts
+            // from the top of the new queue instead of playing
+            // a deleted song or skipping one by index shift.
+            const finishedEntry = queue[queuePos];
+            queue = await readQueue();
+            await resolveQueueRefs(queue);
+            playMode = await readQueueMode();
+            const anchor = finishedEntry
+              ? queue.findIndex((entry) => sameQueueEntry(entry, finishedEntry))
+              : -1;
+            if (playMode === "shuffle") {
+              bag = shuffledIndices(queue.length);
+              bagPos = anchor >= 0 ? bag.indexOf(anchor) : -1;
+            } else {
+              bag = [];
+              bagPos = 0;
             }
+            queuePos = anchor;
             if (queue.length === 0) {
               await appendLog(`${stamp()} 播放列表是空的`);
             } else {
               const size = landscapeSize(await device.info({ signal }));
               cal = await loadCalibration(size.width, size.height);
-              await launchSky(signal);
-              if (await (fresh ? startSong(0) : advance())) {
+              await ensureSkyForeground(signal);
+              // 1.0.4 (C-L22): checkpoint after the awaits.
+              if (await commandSuperseded(command.seq)) {
+                await appendLog(
+                  `${stamp()} 下一首前收到新命令，这次不切（等新命令处理）`,
+                );
+              } else if (await advanceToPlayable()) {
                 await appendLog(
                   `${stamp()} 下一首：《${status.song}》（第 ${status.queueIndex}/${queue.length} 首）`,
                 );
@@ -1295,8 +1531,13 @@ const runService = async (signal: AbortSignal): Promise<void> => {
               }
               const size = landscapeSize(await device.info({ signal }));
               cal = await loadCalibration(size.width, size.height);
-              await launchSky(signal);
-              if (await startSong(target)) {
+              await ensureSkyForeground(signal);
+              // 1.0.4 (C-L22): checkpoint after the awaits.
+              if (await commandSuperseded(command.seq)) {
+                await appendLog(
+                  `${stamp()} 点播前收到新命令，这次不播（等新命令处理）`,
+                );
+              } else if (await startSong(target)) {
                 await appendLog(
                   `${stamp()} 点播：《${status.song}》（第 ${target + 1}/${queue.length} 首，${status.speed}×）`,
                 );
@@ -1310,7 +1551,15 @@ const runService = async (signal: AbortSignal): Promise<void> => {
               ];
               bagPos = 0;
             }
-            if (await startSong(target)) {
+            // 1.0.3(3): mid-playback tap-to-play had no front
+            // check either — same shape as the next gap above.
+            await ensureSkyForeground(signal);
+            // 1.0.4 (C-L22): checkpoint after the check.
+            if (await commandSuperseded(command.seq)) {
+              await appendLog(
+                `${stamp()} 点播前收到新命令，这次不播（等新命令处理）`,
+              );
+            } else if (await startSong(target)) {
               await appendLog(
                 `${stamp()} 点播：《${status.song}》（第 ${target + 1}/${queue.length} 首）`,
               );
@@ -1352,17 +1601,36 @@ const runService = async (signal: AbortSignal): Promise<void> => {
         } else if (command.cmd === "reloadqueue") {
           // Per-song gear edit (0.4.5): merge only the gear
           // fields from the on-disk queue into the in-memory
-          // one, by index. Order, notes and queuePos stay
+          // one. 1.0.4 (C-L21): matched by identity
+          // (sameQueueEntry), not by index — the old index
+          // merge put a gear on the wrong song whenever a song
+          // had been deleted and another added (same length,
+          // shifted positions). Order, notes and queuePos stay
           // untouched, and the current song keeps the speed it
-          // started with. A length mismatch means the queue was
-          // structurally edited mid-playback, which the
-          // in-memory copy does not track anyway — skip then.
+          // started with. A disk entry with no gear clears the
+          // in-memory gear back to "follow the global speed".
           const disk = await readQueue();
-          if (disk.length === queue.length) {
-            for (let i = 0; i < queue.length; i++) {
-              queue[i].gear = disk[i].gear;
+          for (const diskEntry of disk) {
+            const target = queue.find((entry) =>
+              sameQueueEntry(entry, diskEntry),
+            );
+            if (target) {
+              if (diskEntry.gear === undefined) {
+                delete target.gear;
+              } else {
+                target.gear = diskEntry.gear;
+              }
             }
           }
+        } else {
+          // 1.0.4 (C-M12/K2): a command that matches no branch
+          // for the current state used to vanish silently while
+          // its sender had already been told "已发送". Log the
+          // drop — every command now either executes or leaves
+          // a line saying why it did not.
+          await appendLog(
+            `${stamp()} 「${command.cmd}」当前是${status.state}态，没执行（#${command.seq}）`,
+          );
         }
         await persist();
       }
@@ -1376,7 +1644,19 @@ const runService = async (signal: AbortSignal): Promise<void> => {
         lastBannerCheckAt = Date.now();
         try {
           const fg = (await device.foregroundApplication.get({ signal })) ?? "";
-          const away = fg !== "" && !fg.toLowerCase().includes("sky");
+          // 1.0.4 (C-M15/K5): the same exact-equality standard
+          // as ensureSkyForeground (1.0.3(3)) — the foreground
+          // bundle id must EQUAL the installed Sky bundle id.
+          // The old test (`fg` non-empty and no "sky"
+          // substring) froze nothing when the foreground could
+          // not be read (fg === "") and treated Bluesky (whose
+          // bundle id contains "sky") as the game. An unreadable
+          // foreground now counts as "not in the game" and
+          // freezes, and so does any app that merely contains
+          // "sky" in its id. findSkyBundleId never throws (it
+          // returns null), so a null here also freezes.
+          const skyId = await findSkyBundleId(signal);
+          const away = skyId === null || fg !== skyId;
           const banner = away ? false : await bannerPresent();
           if (away || banner) {
             freezePlayback();
@@ -1410,7 +1690,7 @@ const runService = async (signal: AbortSignal): Promise<void> => {
             } else {
               await appendLog(
                 away
-                  ? `${stamp()} 已离开光遇（前台是 ${fg}），已暂停《${status.song}》——回游戏后来本页点继续`
+                  ? `${stamp()} 已离开光遇（前台是 ${fg || "查不到前台"}），已暂停《${status.song}》——回游戏后来本页点继续`
                   : `${stamp()} 检测到通知横幅，已暂停《${status.song}》——处理掉后来本页点继续`,
               );
             }
@@ -1473,8 +1753,26 @@ const runService = async (signal: AbortSignal): Promise<void> => {
           }
         }
       }
-    } catch {
-      // Transient device/file errors must not kill the loop either.
+    } catch (error) {
+      // 1.0.4 (C-H1/K2): the old empty catch swallowed every
+      // failure in the loop — a damaged queue file made the play
+      // command vanish with no playback, no dialog and no log
+      // line, and only hand-editing the file recovered it. The
+      // loop still never dies on an error, but the error is now
+      // written to the shared log with the command it hit, so a
+      // failed command is visible and retryable instead of
+      // silently lost. (The seq was already consumed when the
+      // command was read, so a failed command is consumed-but-
+      // reported, never silently dropped; a fixable cause such
+      // as a malformed queue entry is handled where it arises
+      // — resolveQueueRefs no longer throws on it.)
+      try {
+        await appendLog(
+          `${stamp()} 服务循环出错：${String(error)}（命令 ${status.lastCmd || "无"}，状态 ${status.state}）`,
+        );
+      } catch {
+        // Even the log write failed; the loop still continues.
+      }
     }
     // Adaptive wait: coarse poll while idle; a fine wait once the
     // next submission moment is close, so submissions land on their
@@ -1548,6 +1846,32 @@ const newerThan = (remote: string, local: string): boolean => {
 // Actions.
 // ---------------------------------------------------------------------------
 
+/**
+ * Which states a control command may run in (1.0.4, C-M12):
+ * play only from idle, pause only while playing, resume only
+ * while paused; next and stop are valid in any state. A command
+ * sent in the wrong state used to be silently dropped by the
+ * service while this action still replied "已发送" — the exact
+ * "failed but reported as success" shape behind the no-error
+ * next-song failure. Wrong-state calls are now refused here,
+ * before sendCommand, with the real state in the reply; the
+ * service also logs any drop that still slips through a race
+ * (see the trailing else in the command dispatch).
+ */
+const CONTROL_STATES: Record<string, readonly string[]> = {
+  play: ["idle"],
+  pause: ["playing"],
+  resume: ["paused"],
+  next: ["idle", "playing", "paused"],
+  stop: ["idle", "playing", "paused"],
+};
+
+const STATE_TEXT: Record<string, string> = {
+  idle: "待机",
+  playing: "播放中",
+  paused: "已暂停",
+};
+
 const control = (
   cmd: "play" | "pause" | "resume" | "next" | "stop",
   title: string,
@@ -1558,6 +1882,13 @@ const control = (
     ...(expose ? { expose: ["shortcuts"] as const } : {}),
     output: report,
     run: async (_input, { caller }) => {
+      const current = await readStatus();
+      const state = current?.state ?? "idle";
+      if (!CONTROL_STATES[cmd].includes(state)) {
+        const line = `当前是${STATE_TEXT[state] ?? state}态，「${cmd}」没发（${cmd === "play" ? "待机时才能开始播放" : cmd === "pause" ? "播放中才能暂停" : "已暂停时才能继续"}）`;
+        await appendLog(`${stamp()} 收到「${cmd}」（来自 ${caller}）但${line}`);
+        return line;
+      }
       const seq = await sendCommand(cmd);
       await appendLog(`${stamp()} 收到「${cmd}」（来自 ${caller}，#${seq}）`);
       return `已发送 ${cmd}（#${seq}，来自 ${caller}）`;
@@ -1780,6 +2111,12 @@ export default defineExtension({
         if (!song) {
           return "我的曲库里没找到这首";
         }
+        // 1.0.4 (C-M11): the same empty-sheet guard the builtin
+        // branch has — the mine branch used to queue a 0-note
+        // song straight into a stuck "playing" state.
+        if (!Array.isArray(song.notes) || song.notes.length === 0) {
+          return `《${song.name}》的谱面是空的，没加进队列`;
+        }
         queue.push({ name: song.name, source: "mine", notes: song.notes });
         await writeQueue(queue);
         return `已加入队列：《${song.name}》（队列共 ${queue.length} 首）`;
@@ -1921,11 +2258,25 @@ export default defineExtension({
           return "播放列表是空的，先加几首歌";
         }
         try {
+          // 1.0.4 (C-L20): duplicate names are told apart by
+          // queue position — a name that occurs twice is shown
+          // with its position ("《夜曲》（第 2 首）"), so tapping
+          // the second one no longer plays the first. Unique
+          // names display exactly as before.
+          const nameCounts = new Map<string, number>();
+          for (const entry of queue) {
+            nameCounts.set(entry.name, (nameCounts.get(entry.name) ?? 0) + 1);
+          }
+          const labels = queue.map((entry, i) =>
+            (nameCounts.get(entry.name) ?? 0) > 1
+              ? `${entry.name}（第 ${i + 1} 首）`
+              : entry.name,
+          );
           const chosen = await requestDisambiguation(
-            queue.map((entry) => entry.name),
+            labels,
             "选一首来弹",
           );
-          const index = queue.findIndex((entry) => entry.name === chosen);
+          const index = labels.findIndex((label) => label === chosen);
           if (index < 0) {
             return `播放列表里没有《${chosen}》`;
           }
@@ -1960,7 +2311,18 @@ export default defineExtension({
         } else if (/^\d+$/.test(trimmed)) {
           index = parseInt(trimmed, 10) - 1;
         } else {
-          index = queue.findIndex((entry) => entry.name === trimmed);
+          // 1.0.4 (C-L20): a bare name that matches more than
+          // one queued song is ambiguous — refuse it and name
+          // the positions instead of silently playing the
+          // first match. A numbered input ("2" / "2. ") or a
+          // unique name still plays directly.
+          const matches = queue
+            .map((entry, i) => (entry.name === trimmed ? i : -1))
+            .filter((i) => i >= 0);
+          if (matches.length > 1) {
+            return `《${trimmed}》在播放列表里有 ${matches.length} 首（第 ${matches.map((i) => i + 1).join("、")} 首），请用序号指定要弹哪一首`;
+          }
+          index = matches.length === 1 ? matches[0] : -1;
         }
         if (index < 0 || index >= queue.length) {
           return `播放列表里没有《${trimmed}》`;
@@ -2161,7 +2523,16 @@ export default defineExtension({
       output: report,
       run: async (_input, { caller }) => {
         const current = await readStatus();
-        const cmd = current?.state === "paused" ? "resume" : "pause";
+        // 1.0.4 (C-M12): idle has nothing to pause — the old
+        // code sent "pause" anyway, the service dropped it, and
+        // the shortcut still reported success. Refuse it here
+        // with the real state instead.
+        if (!current || current.state === "idle") {
+          const line = "当前是待机，没有在播的歌，暂停/继续没发";
+          await appendLog(`${stamp()} 收到「pauseresume」（来自 ${caller}）但${line}`);
+          return line;
+        }
+        const cmd = current.state === "paused" ? "resume" : "pause";
         const seq = await sendCommand(cmd);
         await appendLog(`${stamp()} 收到「${cmd}」（来自 ${caller}，#${seq}）`);
         return `已发送 ${cmd}（#${seq}，来自 ${caller}）`;

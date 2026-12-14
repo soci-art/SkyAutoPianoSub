@@ -2,16 +2,92 @@ import { assets, dataDirectory } from "@swipt/api/file-system";
 
 import type { Calibration } from "./keys";
 
-const readJson = async <T>(name: string): Promise<T | null> => {
+/**
+ * JSON file reads/writes (1.0.4, C-H2).
+ *
+ * Write side — atomic + one backup: the payload goes to
+ * `<name>.tmp` first, the current file (if any) is copied to
+ * `<name>.bak`, then the tmp file is moved onto `<name>`. A
+ * kill mid-write therefore leaves either the old file or the
+ * new file intact, never a truncated one; the tmp orphan is
+ * harmless and overwritten by the next write. `move` may refuse
+ * to overwrite on some hosts, so a failed move retries after
+ * deleting the target — the backup still covers that window.
+ *
+ * Read side — the old "corrupt reads as null (empty)" contract
+ * is gone (same item): a missing file reads as null (fresh
+ * install / never written), but a present-but-unparseable file
+ * first falls back to the `.bak` copy and, when that is missing
+ * or corrupt too, THROWS instead of silently presenting empty
+ * data. Callers that used `?? []` / `?? freshStatus` keep their
+ * meaning for the missing-file case only; a genuinely damaged
+ * file now surfaces as an error (and the service loop logs it,
+ * C-H1) instead of wiping the queue / my library to empty.
+ * A missing main file with a good backup also reads the backup
+ * (covers the delete-then-move window above).
+ */
+const readJsonText = async (name: string): Promise<string | null> => {
   try {
-    return JSON.parse(await dataDirectory.file(name).text()) as T;
+    return await dataDirectory.file(name).text();
   } catch {
     return null;
   }
 };
 
-const writeJson = (name: string, value: unknown) =>
-  dataDirectory.file(name).write(JSON.stringify(value));
+const parseBackup = async <T>(name: string): Promise<T | null> => {
+  const backupText = await readJsonText(`${name}.bak`);
+  if (backupText === null) {
+    return null;
+  }
+  try {
+    return JSON.parse(backupText) as T;
+  } catch {
+    return null;
+  }
+};
+
+const readJson = async <T>(name: string): Promise<T | null> => {
+  const text = await readJsonText(name);
+  if (text === null) {
+    // No main file: a backup means the last write died between
+    // the backup copy and the move — read the backup, not empty.
+    return parseBackup<T>(name);
+  }
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    const backup = await parseBackup<T>(name);
+    if (backup !== null) {
+      return backup;
+    }
+    throw new Error(
+      `${name} 已损坏且没有可用的备份（不是空文件，别当空处理）`,
+    );
+  }
+};
+
+const writeJson = async (name: string, value: unknown) => {
+  const tmp = dataDirectory.file(`${name}.tmp`);
+  await tmp.write(JSON.stringify(value));
+  // One backup generation: best effort — a backup failure must
+  // never block the write itself.
+  try {
+    const current = dataDirectory.file(name);
+    if (await current.stat()) {
+      await current.copy(dataDirectory.file(`${name}.bak`));
+    }
+  } catch {
+    // No current file yet, or the copy failed: proceed; the tmp
+    // file still lands atomically below.
+  }
+  const target = dataDirectory.file(name);
+  try {
+    await tmp.move(target);
+  } catch {
+    await target.delete().catch(() => undefined);
+    await tmp.move(target);
+  }
+};
 
 /** True when a file with this name exists in the data directory. */
 export const dataFileExists = async (name: string): Promise<boolean> => {
@@ -176,15 +252,18 @@ export const writeQueue = async (queue: QueueEntry[]) => {
  * mode switch (setplaymode, and shuffleplay as its alias) writes
  * it. Since 0.4.7 the mode never reorders the queue file (the
  * file stays alphabetical); in shuffle mode the service picks
- * the next song from an in-memory shuffled bag instead.
+ * the next song from an in-memory shuffled bag instead. No record
+ * (or an unknown value) reads as shuffle (1.0.4(2), Grace
+ * 2026-12-12): shuffle is the default; only an explicitly stored
+ * "normal" reads back as normal.
  */
 export type QueueMode = "normal" | "shuffle";
 
 export const readQueueMode = async (): Promise<QueueMode> =>
   ((await readJson<{ mode?: string }>("queuemode.json"))?.mode ===
-  "shuffle"
-    ? "shuffle"
-    : "normal");
+  "normal"
+    ? "normal"
+    : "shuffle");
 
 export const writeQueueMode = (mode: QueueMode) =>
   writeJson("queuemode.json", { mode });

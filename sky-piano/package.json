@@ -1,9 +1,9 @@
 {
   "name": "sky-piano",
   "private": true,
-  "version": "0.4.9",
+  "version": "0.4.16",
   "scripts": {
-    "build": "swipt project build",
+    "build": "node scripts/sync-version.mjs && swipt project build",
     "check": "tsc"
   },
   "devDependencies": {
